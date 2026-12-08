@@ -169,6 +169,40 @@ it('перевод сайта на русский не встал: страни�
         delete (window as unknown as Record<string, unknown>).__scSiteTranslation;
     }
 });
+it('волна догоняет новую главную и встаёт в основной колонке над встроенными полками', async () => {
+    fakeSite(relatedTracks);
+    document.body.innerHTML = '<div class="l-main"><div class="l-content"></div></div>' +
+        '<aside class="l-sidebar-right"><iframe src="/n/embeds/right-hand-rail/home"></iframe></aside>';
+    const column = document.querySelector('.l-content')!;
+    const embed = '<div class="homeSduiEmbed"><div class="webiEmbeddedModule"><div class="webiEmbeddedModuleContainer">' +
+        '<div style="height:1600px"><iframe class="webiEmbeddedModuleIframe" src="/n/embeds/home-sdui?embedded=module"></iframe></div></div></div></div>';
+
+    window.eval(waveScript());
+    await vi.advanceTimersByTimeAsync(100);
+    expect(document.getElementById('sc-wave')).toBeNull();
+    column.innerHTML = embed;
+    await vi.advanceTimersByTimeAsync(100);
+    const wave = document.getElementById('sc-wave');
+    expect(wave?.parentElement).toBe(column);
+    expect(wave?.nextElementSibling).toBe(column.querySelector('.homeSduiEmbed'));
+
+    history.pushState(null, '', '/feed');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(document.getElementById('sc-wave')).toBeNull();
+
+    history.pushState(null, '', '/discover');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(column.firstElementChild).toBe(wave);
+    expect(document.querySelectorAll('#sc-wave')).toHaveLength(1);
+
+    column.innerHTML = '<div class="modular-home-mixed-selection latestUpload artistConnect"></div>' +
+        '<div class="modular-home-mixed-selection" data-test-id="home"></div>';
+    await vi.advanceTimersByTimeAsync(100);
+    expect(wave?.nextElementSibling).toBe(column.querySelector('[data-test-id="home"]'));
+});
+
 it('подбирает треки до запуска, запускает волну и гасит автоплей сайта', async () => {
     const site = fakeSite(relatedTracks);
     window.eval(waveScript());

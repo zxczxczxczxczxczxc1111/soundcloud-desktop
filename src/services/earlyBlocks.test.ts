@@ -42,6 +42,19 @@ it('новая музыка от артиста скрывается до кад
     expect(getComputedStyle(item).display).not.toBe('none');
 });
 
+it('оба заголовка полки «Лайкнули» с самого начала управляются одним переключателем', async () => {
+    history.replaceState(null, '', '/discover');
+    installEarlyBlocks(homeBlocksCss((key) => homeBlockDefaults[key]));
+    document.body.innerHTML = ['Liked by', 'Liked by people you follow', 'Лайкнули те, за кем ты следишь'].map((title) =>
+        `<li class="mixedModularHome__item"><h2 class="mixedSelectionModule__titleText">${title}</h2></li>`).join('');
+    await Promise.resolve();
+    const items = [...document.querySelectorAll('li')];
+    expect(items.map((item) => item.dataset.scShelf)).toEqual(['liked', 'liked', 'liked']);
+    expect(items.map((item) => getComputedStyle(item).display)).toEqual(['none', 'none', 'none']);
+    installEarlyBlocks(homeBlocksCss((key) => key === 'homeLiked' || homeBlockDefaults[key]));
+    expect(items.map((item) => getComputedStyle(item).display)).toEqual(['list-item', 'list-item', 'list-item']);
+});
+
 it('неизвестная полка скрывается до кадра и показывается переключателем других полок', async () => {
     installEarlyBlocks(homeBlocksCss((key) => homeBlockDefaults[key]));
     document.body.innerHTML = '<li class="mixedModularHome__item"><h2 class="mixedSelectionModule__titleText">Something new</h2></li><section id="sc-wave">Моя волна</section>';

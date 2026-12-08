@@ -15,7 +15,7 @@ export function installEarlyBlocks(css: string): void {
         ['mixed', /^(Mixed for|Миксы для)( |$)/i], ['stations', /^(Discover with Stations|Станции)$/i],
         ['trending', /^(Trending by genre|В тренде по жанрам)$/i], ['made', /^(Made for|Для)( |$)/i],
         ['curated', /^(Curated by SoundCloud|Подборки SoundCloud)$/i], ['albums', /^(Albums for|Альбомы для)( |$)/i],
-        ['liked', /^(Liked by|Лайкнули)$/i], ['buzzing', /^(Artists to watch out for|Артисты, за которыми стоит следить)$/i],
+        ['liked', /^(?:Liked by(?: people you follow)?|Лайкнули(?: те, за кем ты следишь)?)$/i], ['buzzing', /^(Artists to watch out for|Артисты, за которыми стоит следить)$/i],
         ['voicenotes', /^((Exclusive )?Voice Notes|Голосовые от артистов)$/i],
         ['newmusic', /^(New Music From|Новая музыка от) .+$/i],
     ];

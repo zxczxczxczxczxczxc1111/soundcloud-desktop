@@ -34,6 +34,7 @@ import * as glowModule from './wave/glow';
 import type { QuietOptions } from './wave/quiet';
 import * as waveSourcesModule from './wave/sources';
 import type { ScMix } from './wave/sources';
+import { HOME_SDUI_SELECTOR } from './homeBlocks';
 
 // Разбор версий, сеть подбора и пул «Моей музыки» живут в своих модулях. Функции страницы зовут их по голому имени: в Node имя
 // берётся отсюда, на странице из объявлений identityHelpers и sourceHelpers в той же обёртке.
@@ -190,6 +191,7 @@ export interface WaveWindow extends Window {
     };
 }
 interface WaveConfig {
+    homeSduiSelector: string;
     texts: Record<'ru' | 'en', WaveTexts>;
     /** Музыка в этом запуске клиента уже звучала: сессия, сохранённая во время игры, продолжает играть (страница упала
      * или перезагружена). Сразу после запуска клиента сессия встаёт на паузу, чтобы не встречать громкой музыкой */
@@ -4918,13 +4920,16 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         };
         step();
     }
-    const onPop = (): void => { poppedAt = Date.now(); };
+    const onPop = (): void => { poppedAt = Date.now(); scheduleMount(); };
 
     function mount(): void {
         const home = location.pathname === '/discover' || location.pathname === '/';
-        if (!home) return;
-        const anchor = document.querySelector('.modular-home-mixed-selection');
-        if (!anchor?.parentElement) return;
+        const anchor = home && (document.querySelector(config.homeSduiSelector) ??
+            document.querySelector('.l-content .modular-home-mixed-selection:not(.latestUpload)'));
+        if (!anchor || !anchor.parentElement) {
+            section?.remove();
+            return;
+        }
         ensureStyle();
         if (!section) {
             section = el('section', '');
@@ -4967,7 +4972,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         paintFrame = requestAnimationFrame(() => { paintFrame = 0; paint(); });
     };
     const onResize = (): void => { menuSection.closeMenu(); repaint(); };
-    const observer = new MutationObserver(() => {
+    function scheduleMount(): void {
         if (!frame) frame = requestAnimationFrame(() => {
             frame = 0;
             try {
@@ -4977,7 +4982,8 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
                 console.error('Волна: блок не встал', error);
             }
         });
-    });
+    }
+    const observer = new MutationObserver(scheduleMount);
     let tickTimer: ReturnType<typeof setInterval> | undefined;
     let paintTimer: ReturnType<typeof setInterval> | undefined;
     let glowTimer: ReturnType<typeof setInterval> | undefined;
@@ -5125,7 +5131,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
     window.addEventListener('popstate', onPop);
     document.addEventListener('visibilitychange', repaint);
     document.addEventListener('visibilitychange', onShown);
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    observer.observe(document.documentElement, { childList: true, subtree: true, attributeFilter: ['data-sc-home'] });
     state = 'loading';
     menuSection.watchFrames();
     mount();
@@ -5148,6 +5154,6 @@ export function waveQuietScript(quiet: QuietOptions): string {
 }
 
 export function waveScript(resume = false, quiet: QuietOptions = { edges: true, crossfade: 5 }): string {
-    const config: WaveConfig = { texts: WAVE_TEXTS, resume, quiet };
+    const config: WaveConfig = { texts: WAVE_TEXTS, resume, quiet, homeSduiSelector: HOME_SDUI_SELECTOR };
     return '(function(){\n' + pageHelpers.map((helper) => helper.toString()).join('\n') + '\n(' + installWave.toString() + ')(' + JSON.stringify(config) + ', installPlaybackPage, installPlaybackRecovery);\n})();';
 }

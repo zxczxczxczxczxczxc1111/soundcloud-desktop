@@ -10,7 +10,7 @@ import { AdblockService } from './services/adblockService';
 import { ViewStyles } from './services/viewStyles';
 import { ARTIST_TOOLS_CSS, pageFeaturesScript } from './services/pageFeatures';
 import { fullShuffleScript } from './services/fullShuffle';
-import { homeBlockDefaults, homeBlocksCss, homePageScript, isHomeBlockKey } from './services/homeBlocks';
+import { homeBlockDefaults, homeBlocksCss, homeFrameSettingsScript, homePageScript, isHomeBlockKey, type HomeBlockKey } from './services/homeBlocks';
 import { waveQuietScript, waveScript } from './services/wave';
 import { quietOptionsOf, type QuietOptions } from './services/wave/quiet';
 import { pageMotionScript } from './services/pageMotion';
@@ -1200,7 +1200,7 @@ async function init() {
             await contentView.webContents.executeJavaScript(fullShuffleScript(store.get('fullShuffle', true) === true));
             // Плавность раньше волны: волна берёт у неё цвета обложек
             await contentView.webContents.executeJavaScript(pageMotionScript(store.get('reduceMotion', false) === true));
-            await contentView.webContents.executeJavaScript(homePageScript());
+            await contentView.webContents.executeJavaScript(homePageScript(isHomeBlockShown));
             await contentView.webContents.executeJavaScript(waveScript(playback.playedThisRun, quietOptions()));
             await contentView.webContents.executeJavaScript(playerAreaScript());
             await contentView.webContents.executeJavaScript(searchLinkScript());
@@ -1275,6 +1275,7 @@ async function init() {
             }
         } else if (key === 'hidePromotions' || key === 'hideEventsNearYou' || key === 'hideArtistUpsells' || key === 'hideHeaderExtras' || isHomeBlockKey(key)) {
             applyThemeToContent();
+            if (isHomeBlockKey(key)) void contentView.webContents.executeJavaScript(homeFrameSettingsScript(isHomeBlockShown)).catch(console.error);
         } else if (key === 'fullShuffle') {
             void contentView.webContents.executeJavaScript(fullShuffleScript(data.value === true)).catch(console.error);
         } else if (key === 'reduceMotion') {
@@ -1319,9 +1320,10 @@ async function init() {
 
 
 const viewStyles = new ViewStyles();
+const isHomeBlockShown = (key: HomeBlockKey): boolean => store.get(key, homeBlockDefaults[key]) === true;
 function hiddenBlocksCSS(): string {
     return [
-        homeBlocksCss((key) => store.get(key, homeBlockDefaults[key]) === true),
+        homeBlocksCss(isHomeBlockShown),
         store.get('hideArtistUpsells', true) ? ARTIST_TOOLS_CSS : '',
         store.get('hideHeaderExtras', true) ? '.header .header__fanUpsell,.header .header__forArtistsButton,.header .header__soundInput{display:none!important}' : '',
         store.get('hidePromotions', true) ? '.banner.m-promotion{display:none!important}' : '',
