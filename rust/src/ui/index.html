@@ -1,0 +1,63 @@
+<div class="scroll-space" aria-hidden="true"></div>
+<div id="scene" class="scene" lang="ru" role="region" aria-label="Плеер">
+  <div id="view" class="view"></div>
+  <p id="player-error" class="player-error" role="status" hidden></p>
+</div>
+
+  <template id="scene-1">
+    <div class="deck-bar">
+      <div class="deck-inner">
+        <div class="deck-track" data-slot="track"></div>
+        <div class="deck-center">
+          <div data-slot="transport"></div>
+          <div data-slot="seek"></div>
+        </div>
+        <div class="deck-side" data-slot="tools"></div>
+      </div>
+    </div>
+    <aside class="queue queue-drawer" data-slot="queue" id="queue" aria-label="Очередь" hidden></aside>
+  </template>
+
+  <template id="scene-2">
+    <div class="wave-scroll">
+      <section class="wave-shell">
+        <div class="wave-stage">
+          <div class="wave-ambient" data-slot="light" aria-hidden="true"></div>
+          <div class="wave-top">
+            <div class="wave-copy" data-slot="track"></div>
+            <div class="wave-right">
+              <div class="sheet-nav" data-slot="mode-tools"></div>
+              <button type="button" class="wave-art" data-slot="art" data-action="fullscreen" aria-label="Открыть обложку на весь экран" title="На весь экран"></button>
+            </div>
+          </div>
+          <div class="wave-seek" data-slot="seek"></div>
+          <div class="wave-controls">
+            <div data-slot="track-tools"></div>
+            <div data-slot="transport"></div>
+            <div class="wave-side" data-slot="tools"></div>
+          </div>
+        </div>
+        <section class="queue queue-wave" data-slot="queue" id="queue" aria-label="Очередь"></section>
+      </section>
+    </div>
+  </template>
+
+  <template id="scene-3">
+    <div class="cover-layout">
+      <div class="cover-ambient" data-slot="light" aria-hidden="true"></div>
+      <div class="cover-nav" data-slot="mode-tools"></div>
+      <section class="cover-stage">
+        <div class="cover-stack">
+          <div class="cover-art" data-slot="art"></div>
+          <div class="cover-copy" data-slot="track"></div>
+          <div class="cover-seek" data-slot="seek"></div>
+          <div class="cover-controls">
+            <div data-slot="track-tools"></div>
+            <div data-slot="transport"></div>
+            <div class="cover-side" data-slot="tools"></div>
+          </div>
+        </div>
+      </section>
+      <aside class="queue queue-cover" data-slot="queue" id="queue" aria-label="Очередь"></aside>
+    </div>
+  </template>

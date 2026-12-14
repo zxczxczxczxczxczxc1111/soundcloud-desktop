@@ -7,3 +7,11 @@ docs/
 .env
 .env.*
 *.log
+/rust/target/
+/dist/
+*.scbackup
+*.pem
+*.pfx
+*.p12
+*.p8
+*.key

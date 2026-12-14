@@ -1,0 +1,14 @@
+EasyList domain data
+
+Source and attribution
+The EasyList authors (https://easylist.to/)
+https://github.com/easylist/easylist/blob/master/easylist/easylist_adservers.txt
+Source SHA-256 67D49249EB2B28F0380EF24B77B4EE163F19EABF51C3FA5BC037D05E92E01B45
+Retrieved 2026-12-14.
+
+Adapted for the local SoundCloud Desktop client. Extracted simple domain
+and third-party domain rules, removed filter syntax, omitted selected
+service and authentication domains, sorted and deduplicated.
+The adapted domain data is licensed under CC BY-SA 3.0 Unported.
+https://creativecommons.org/licenses/by-sa/3.0/
+https://easylist.to/pages/licence.html

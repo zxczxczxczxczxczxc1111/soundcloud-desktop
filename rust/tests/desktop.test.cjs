@@ -1,0 +1,374 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const glue = fs.readFileSync(path.resolve(__dirname, '../src/desktop.js'), 'utf8');
+
+function fixture() {
+    let active = 11;
+    const requests = [];
+    const handlers = {};
+    const signal = [];
+    const ctx = vm.createContext({
+        chrome: { webview: {
+            postMessage(data) { requests.push(JSON.parse(data)); },
+            addEventListener(name, fn) { handlers[name] = fn; }
+        } },
+        location: new URL('https://soundcloud.com/discover'), document: { querySelector: () => null },
+        crypto, URL, URLSearchParams, TextEncoder, setTimeout, clearTimeout, SC_NONCE: 'test',
+        navigator: { userActivation: { isActive: true } }, scSettings: () => ({ siteLanguage: 'ru' }),
+        addEventListener(name, fn) { handlers[name] = fn; },
+        scUser: async () => active, scOpenPanel: key => signal.push(key)
+    });
+    vm.runInContext('const window = globalThis;\n' + glue, ctx);
+    return {
+        ctx, signal, handlers, requests, switchUser: id => { active = id; },
+        answer(index, value) { handlers.message({ data: JSON.stringify({ id: requests[index].id, ok: true, value }) }); }
+    };
+}
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+test('запросы разделены по номеру, ответ предыдущему пользователю не выдаётся', async () => {
+    const f = fixture();
+    const first = f.ctx.scRequest(11, 'soundcloud:library:loadSession', [11]);
+    const second = f.ctx.scRequest(11, 'soundcloud:library:listMixes', [11]);
+    await turn();
+    assert.equal(f.requests.length, 2);
+    f.answer(1, ['mix']);
+    assert.equal((await second)[0], 'mix');
+    f.switchUser(12);
+    f.answer(0, { signedIn: true });
+    await assert.rejects(first, /Аккаунт/);
+    await assert.rejects(f.ctx.scRequest(11, 'history:init', []));
+    assert.equal(f.requests.length, 2);
+});
+
+test('команды приложения не исполняются на страницах входа и приватных ссылках', async () => {
+    const f = fixture();
+    assert.equal(f.ctx.__scDesktop.open('settings'), false);
+    assert.equal(f.ctx.__scDesktop.open('history', 'wrong'), false);
+    assert.equal(f.ctx.__scDesktop.open('settings', 'test'), false);
+    await assert.rejects(f.ctx.scRequest(11, 'history:init', []));
+    await assert.rejects(f.ctx.scRequest(11, 'desktop:get', []));
+    assert.deepEqual(f.signal, []);
+    for (const suffix of ['/login', '/account', '/a/b/s-key', '/a/b?secret_token=x']) {
+        f.ctx.location = new URL('https://soundcloud.com' + suffix);
+        assert.equal(f.ctx.__scDesktop.open('history', 'test'), false);
+        await assert.rejects(f.ctx.scRequest(11, 'history:init', []));
+    }
+    assert.equal(f.requests.length, 0);
+    assert.deepEqual(f.signal, []);
+});
+
+test('закрытие страницы отклоняет незавершённое чтение и игнорирует поздний ответ', async () => {
+    const f = fixture();
+    const pending = f.ctx.scRequest(11, 'soundcloud:library:listMixes', [11]);
+    await turn();
+    f.handlers.pagehide();
+    f.answer(0, 'old');
+    await assert.rejects(pending, /закрыта/);
+});
+
+test('трей передаёт одно действие при скрытой панели, лайк через него не вызывается', () => {
+    const f = fixture();
+    const calls = [];
+    f.ctx.document.hidden = true;
+    f.ctx.document.querySelector = s => s === '.playControls' ? { matches: () => false } : null;
+    f.ctx.scLegacySite = { playback: key => calls.push(key) };
+    for (const command of ['toggle', 'prev', 'next', 'like']) f.ctx.__scDesktop.open(command, 'test');
+    assert.deepEqual(calls, ['toggle', 'previous', 'next']);
+});
+
+test('идентификатор позиции относится к последнему подтверждённому снимку очереди', async () => {
+    const f = fixture();
+    const save = data => f.ctx.scRequest(11, 'soundcloud:library:saveSession', [11, data]);
+    assert.equal(await save({ progress: true }), false);
+    for (const [index, data] of [{ items: [1, 2] }, { progress: true }, { items: [1, 3] }].entries()) {
+        const request = save(data);
+        await turn();
+        f.answer(index, true);
+        assert(await request);
+    }
+    const [a, b, c] = f.requests.map(req => req.args[1].snapshotId);
+    assert.equal(a, b);
+    assert.notEqual(a, c);
+});
+
+test('при уходе без ожидания отправляется только журнал того же пользователя', () => {
+    const f = fixture();
+    const add = 'soundcloud:wave-journal:add';
+    assert(!f.ctx.scCheckpoint(11, 'history:search', [11, ['name']]));
+    assert(!f.ctx.scCheckpoint(11, add, [12, [22]]));
+    assert(f.ctx.scCheckpoint(11, add, [11, [22]]));
+    assert.equal(f.requests.length, 1);
+    f.ctx.location = new URL('https://soundcloud.com/login');
+    assert(!f.ctx.scCheckpoint(11, add, [11, [22]]));
+});
+
+test('выход подтверждается только после завершения сохранения и с ключом окна', async () => {
+    const f = fixture();
+    let finish;
+    f.ctx.__scSaveSession = () => new Promise(resolve => { finish = resolve; });
+    assert.equal(await f.ctx.__scDesktop.flush('wrong', 1), false);
+    assert.equal(await f.ctx.__scDesktop.flush('test', 0), false);
+    const pending = f.ctx.__scDesktop.flush('test', 1);
+    await turn();
+    assert.equal(f.requests.length, 0);
+    finish();
+    assert.equal(await pending, true);
+    assert.deepEqual(f.requests, [{ nonce: 'test', done: true, flush: 1 }]);
+});
+
+test('переполненная очередь повторяет тот же хвост и не подтверждает сбой', async () => {
+    const f = fixture();
+    let remaining = 1;
+    f.ctx.__scWaveTakeSignals = () => remaining-- > 0 ? { userId: 11, signals: [{ id: 22 }] } : null;
+    const pending = f.ctx.__scDesktop.flush('test', 4);
+    await turn();
+    f.handlers.message({ data: JSON.stringify({ id: f.requests[0].id, ok: false, error: 'storage-busy' }) });
+    await new Promise(resolve => setTimeout(resolve, 125));
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(f.requests[0].args, f.requests[1].args);
+    f.answer(1, null);
+    assert.equal(await pending, true);
+    assert.equal(f.requests.at(-1).flush, 4);
+    f.ctx.__scSaveSession = async () => { throw Error('write-failed'); };
+    assert.equal(await f.ctx.__scDesktop.flush('test', 5), false);
+    assert.equal(f.requests.at(-1).flush, 4);
+});
+
+test('обложка привязана к треку, повторно передаётся при навигации и очищается при смене аккаунта', () => {
+    const f = fixture();
+    const images = [];
+    f.ctx.Image = class { constructor() { images.push(this); } };
+    f.ctx.btoa = btoa;
+    f.ctx.document.createElement = () => ({ getContext: () => ({ drawImage() {},
+        getImageData: () => ({ data: new Uint8Array(64 * 64 * 4) }) }) });
+    for (const id of ['one', 'two']) {
+        f.ctx.document.querySelector = () => ({ getAttribute: () => '/artist/' + id, closest: () => ({ matches: () => false }) });
+        f.ctx.scPlaybackUpdate(11, 'soundcloud:track-update', {
+            url: 'https://soundcloud.com/artist/' + id, artwork: 'https://i1.sndcdn.com/' + id + '.jpg'
+        });
+    }
+    images[0].onload();
+    assert.equal(f.requests.at(-1).desktop, 'state');
+    images[1].onload();
+    const expected = f.requests.at(-1);
+    assert.equal(expected.desktop, 'cover');
+    assert.equal(expected.track, 'https://soundcloud.com/artist/two');
+    assert.equal(atob(expected.pixels).length, 16384);
+    f.ctx.scPublishState(11, true);
+    assert.deepEqual(f.requests.at(-1), expected);
+    assert.equal(images.length, 2);
+    f.ctx.scPublishState(12, true);
+    images[1].onload();
+    assert.equal(f.requests.at(-1).desktop, 'state');
+});
+
+test('системное состояние не включает приватный адрес, чужую обложку или хвост ссылки', () => {
+    const f = fixture();
+    const url = 'https://soundcloud.com/artist/song';
+    const state = () => f.requests.at(-1);
+    const link = { getAttribute: () => '/artist/song', closest: () => ({ matches: () => false }) };
+    f.ctx.document.querySelector = () => link;
+    const send = value => f.ctx.scPlaybackUpdate(11, 'soundcloud:track-update', {
+        title: 'Песня', author: 'Artist', url: value, isPlaying: true, elapsed: '0:43',
+        artwork: 'https://unrelated.invalid/secret', artistUrl: 'https://soundcloud.com/artist?si=x'
+    });
+    send(url + '?si=x');
+    assert.equal(state().desktop, 'state');
+    assert.equal(state().track.url, url);
+    assert.equal(state().track.artistUrl, 'https://soundcloud.com/artist');
+    assert.equal(state().track.artwork, '');
+    send(url + '?secret_token=x');
+    assert.equal(state().track, null);
+    send(url + '/s-key');
+    assert.equal(state().track, null);
+    send(url);
+    f.ctx.scPublishState(12);
+    assert.equal(state().user, 12);
+    assert.equal(state().track, null);
+});
+
+test('перезапуск трека только при перезагрузке играющей страницы того же профиля', () => {
+    const f = fixture();
+    const storage = new Map();
+    f.ctx.sessionStorage = { getItem: key => storage.get(key), setItem: (key,value) => storage.set(key,value), removeItem: key => storage.delete(key) };
+    let type = 'reload';
+    f.ctx.performance = { getEntriesByType: () => [{ type }] };
+    f.ctx.document.querySelector = () => ({ getAttribute: () => '/artist/song', closest: () => ({ matches: () => false }) });
+    const play = isPlaying => {
+        f.ctx.scPlaybackUpdate(11, 'soundcloud:track-update', { url: 'https://soundcloud.com/artist/song', isPlaying });
+        f.ctx.scRememberPlayback();
+    };
+    play(false);
+    assert(!f.ctx.scResumePlayback());
+    play(true);
+    assert(f.ctx.scResumePlayback());
+    assert(!f.ctx.scResumePlayback());
+    play(true);
+    type = 'navigate';
+    assert(!f.ctx.scResumePlayback());
+    play(true);
+    type = 'reload';
+    f.ctx.scPublishState(12);
+    assert(!f.ctx.scResumePlayback());
+});
+
+test('F5 дожидается сохранения позиции и не заменяет страницу при ошибке', async () => {
+    const f = fixture();
+    f.ctx.sessionStorage = { removeItem() {} };
+    let saves = 0, reloads = 0, done;
+    f.ctx.location.reload = () => { reloads++; };
+    f.ctx.__scSaveSession = () => new Promise(resolve => { saves++; done = resolve; });
+    f.ctx.scPublishState(11);
+    for (let i=0; i<2; i++) assert(f.ctx.__scDesktop.control('reload', null, 'test'));
+    assert.equal(saves, 1);
+    assert.equal(reloads, 0);
+    done();
+    await turn();
+    assert.equal(reloads, 1);
+    f.ctx.__scSaveSession = async () => { throw Error('failed'); };
+    f.ctx.__scDesktop.control('reload', null, 'test');
+    await turn();
+    assert.equal(reloads, 1);
+    assert.equal(f.requests.at(-1).desktop, 'reloadfailed');
+});
+
+test('ответ с названиями от прежнего пользователя отбрасывается после ожидания', async () => {
+    const f = fixture();
+    let done;
+    f.ctx.scPublishState(11);
+    f.ctx.__scResolveTracks = () => new Promise(resolve => {done = resolve;});
+    f.ctx.__scDesktop.control('historyQuery', {user:11,id:8,session:7,play:false,argument:[501]},'test');
+    await turn();
+    f.switchUser(12);
+    done({asked:[501],tracks:[{id:501}]});
+    await turn();
+    assert.equal(f.requests.at(-1).value,null);
+});
+
+test('история ждёт результата и не запрашивает треки другого профиля', async () => {
+    const f = fixture();
+    const control = payload => f.ctx.__scDesktop.control('historyQuery', { session: 11, user: 11, ...payload }, 'test');
+    let done;
+    f.ctx.scPublishState(11);
+    f.ctx.__scOpenTrack = () => new Promise(resolve => { done = resolve; });
+    assert(control({ id: 5, play: true, argument: '/artist/song' }));
+    await turn();
+    assert.equal(f.requests.length, 1);
+    done('unavailable');
+    await turn();
+    assert.deepEqual(f.requests.at(-1), { desktop:'historyResult', nonce:'test', user:11, session:11, id:5, value:'unavailable' });
+    let lookups=0;
+    f.ctx.__scResolveTracks = async ids => { lookups++; return { asked: ids, tracks: [] }; };
+    assert(control({ id: 6, play: false, argument: [101] }));
+    await turn();
+    assert.deepEqual(f.requests.at(-1).value, { asked: [101], tracks: [] });
+    f.switchUser(12);
+    assert(control({ id: 7, play: false, argument: [201] }));
+    await turn();
+    assert.equal(lookups, 1);
+    assert.equal(f.requests.at(-1).value, null);
+});
+
+test('команда локального окна не открывает системный адрес вместо артиста', () => {
+    const f = fixture();
+    const paths = [];
+    f.ctx.__scNavigate = path => { paths.push(path); return true; };
+    for (const path of ['https://unrelated.invalid/', '/logout', '/login', '/a/b', '/a?x=3']) {
+        assert.equal(f.ctx.__scDesktop.control('navigate', path, 'test'), false);
+    }
+    assert.equal(f.ctx.__scDesktop.control('navigate', '/artist', 'wrong'), false);
+    assert.equal(f.ctx.__scDesktop.control('navigate', '/artist', 'test'), true);
+    assert.deepEqual(paths, ['/artist']);
+});
+
+test('кнопка лайка в Windows сверяет именно показанную запись, в QA она отключена', () => {
+    const f = fixture();
+    const calls = [];
+    const track = { url: 'https://soundcloud.com/artist/song', title: 'Песня' };
+    const link = { getAttribute: () => '/artist/song', closest: () => ({ matches: () => false }) };
+    f.ctx.document.querySelector = s => s.startsWith('.playControls') ? link : null;
+    f.ctx.scLegacySite = { playback: command => calls.push(command) };
+    f.ctx.scPlaybackUpdate(11, 'soundcloud:track-update', track);
+    const send = url => f.ctx.__scDesktop.control('like', url, 'test');
+    f.ctx.VOLNA_QA = true;
+    send(track.url);
+    f.ctx.VOLNA_QA = false;
+    send(null);
+    send('https://soundcloud.com/artist/other');
+    assert.deepEqual(calls, []);
+    send(track.url);
+    send(track.url);
+    assert.deepEqual(calls, ['like']);
+});
+
+test('только явная проверка текущего профиля несёт номер запроса панели', async () => {
+    const f = fixture();
+    assert(!f.ctx.__scDesktop.control('sync', 0, 'test'));
+    assert(f.ctx.__scDesktop.control('sync', 7, 'test'));
+    await turn();
+    assert.equal(f.requests[0].sync, 7);
+    assert.equal(f.requests[0].user, 11);
+    assert(f.ctx.__scDesktop.control('sync', null, 'test'));
+    await turn();
+    assert.equal('sync' in f.requests[1], false);
+});
+
+test('запуск по внешней ссылке проверяет профиль, путь и тестовый режим', async () => {
+    const f = fixture();
+    const calls = [];
+    f.ctx.scPublishState(11);
+    f.ctx.scMatchesOwner = id => id === 11;
+    f.ctx.__scOpenTrack = async (path,go,guard) => { if (go && guard()) calls.push(path); return 'played'; };
+    const play = path => f.ctx.__scDesktop.control('externalTrack', path, 'test');
+    f.ctx.VOLNA_QA = true;
+    assert(!play('/artist/song'));
+    f.ctx.VOLNA_QA = false;
+    assert(!play('/artist/song/s-private'));
+    assert(!play('/login/test'));
+    assert(play('/artist/song'));
+    assert(play('/artist/next'));
+    await turn();
+    assert.deepEqual(calls, ['/artist/next']);
+});
+
+test('запоздавшая ссылка не меняет очередь после перехода назад и возврата', async () => {
+    const f = fixture();
+    f.ctx.scPublishState(11);
+    f.ctx.scMatchesOwner = id => id === 11;
+    f.ctx.VOLNA_QA = false;
+    let canPlay;
+    f.ctx.__scOpenTrack = async (path, go, guard) => {
+        canPlay = guard;
+        assert(go && guard());
+        f.ctx.location.pathname = path;
+        return 'played';
+    };
+    assert(f.ctx.__scDesktop.control('externalTrack', '/artist/song', 'test'));
+    await turn();
+    assert(canPlay());
+    f.ctx.location.pathname = '/discover';
+    assert(!canPlay());
+    f.handlers.popstate();
+    f.ctx.location.pathname = '/artist/song';
+    assert(!canPlay());
+});
+
+test('короткая ссылка из поиска требует действия пользователя и передаётся один раз', () => {
+    const f = fixture();
+    const link = 'https://on.soundcloud.com/AA01';
+    f.ctx.VOLNA_QA = true;
+    assert(!f.ctx.scShortLink(link));
+    f.ctx.VOLNA_QA = false;
+    f.ctx.navigator.userActivation.isActive = false;
+    assert(!f.ctx.scShortLink(link));
+    f.ctx.navigator.userActivation.isActive = true;
+    assert(!f.ctx.scShortLink(link + '?secret=1'));
+    assert(f.ctx.scShortLink(link));
+    assert(!f.ctx.scShortLink(link));
+    assert.deepEqual(f.requests, [{ desktop: 'short', nonce: 'test', link }]);
+});

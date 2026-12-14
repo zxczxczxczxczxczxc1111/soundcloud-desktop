@@ -1,0 +1,1021 @@
+use std::{
+    cell::Cell,
+    error::Error,
+    fs::{File, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use serde_json::{json, value::RawValue, Value};
+use tao::{event_loop::EventLoopProxy, platform::windows::WindowExtWindows, window::Window};
+use url::Url;
+use wry::{Rect, WebView};
+
+use crate::{
+    browser::{self, Control, OpenAction, Shortcut},
+    clipboard,
+    panel::{self, Kind, Message, Panel, Scope},
+    platform::{
+        Platform, SystemEvent, TaskbarAction, TaskbarStage, TaskbarState, WindowIntegration,
+        WindowMode,
+    },
+    site_state::{self, SiteState, MAX_SAFE_INT},
+    transport::{self, Transport},
+    tray::Tray,
+    HostEvent,
+};
+
+pub struct Access<'a> {
+    pub window: &'a Window,
+    pub site: &'a WebView,
+    pub transport: &'a Transport,
+    pub platform: &'a mut Platform,
+    pub generation: u64,
+}
+
+pub struct NetworkChange {
+    pub channel: &'static str,
+    pub args: Vec<Value>,
+    pub scope: Scope,
+    pub id: u64,
+}
+
+pub struct InstallRequest {
+    pub scope: Scope,
+    pub id: u64,
+}
+
+pub enum PanelExit {
+    Network(NetworkChange),
+    Update(InstallRequest),
+}
+
+struct Opening {
+    kind: Kind,
+    generation: u64,
+    session: u64,
+    confirmed: Option<u64>,
+    state_by: Instant,
+    loaded_by: Instant,
+}
+
+struct Opened {
+    kind: Kind,
+    scope: Scope,
+    user: u64,
+}
+
+struct SiteSnapshot {
+    generation: u64,
+    state: SiteState,
+}
+
+#[derive(Default)]
+struct RecapBadge {
+    user: u64,
+    pending: bool,
+    next: Option<Instant>,
+}
+
+impl RecapBadge {
+    fn identify(&mut self, user: u64, now: Instant) {
+        if self.user != user {
+            self.user = user;
+            self.pending = false;
+            self.next = (user != 0).then_some(now + Duration::from_secs(15));
+        }
+    }
+
+    fn check(&mut self, now: Instant, current: Option<u64>) -> Option<u64> {
+        if self.next.is_some_and(|deadline| now >= deadline) {
+            self.next = Some(now + Duration::from_secs(30 * 60));
+            if self.user > 0 && current == Some(self.user) {
+                return Some(self.user);
+            }
+        }
+        None
+    }
+
+    fn update(&mut self, user: u64, pending: bool, now: Instant) {
+        if self.user == user && user > 0 {
+            self.pending = pending;
+            self.next = Some(now + Duration::from_secs(30 * 60));
+        }
+    }
+
+    fn seen(&mut self, user: u64, now: Instant) {
+        if self.user == user && user > 0 {
+            self.pending = false;
+            self.next = Some(now);
+        }
+    }
+
+    fn visible(&self, current: Option<u64>) -> bool {
+        self.pending && self.user > 0 && current == Some(self.user)
+    }
+}
+
+struct DwmTrace {
+    file: File,
+    start: Instant,
+    track: Cell<bool>,
+}
+
+impl DwmTrace {
+    fn new(path: PathBuf) -> std::io::Result<Self> {
+        let file = OpenOptions::new().create_new(true).write(true).open(path)?;
+        Ok(Self {
+            file,
+            start: Instant::now(),
+            track: Cell::new(false),
+        })
+    }
+
+    fn event(&self, event: &'static str) {
+        let _ = writeln!(
+            &self.file,
+            "{{\"ms\":{},\"event\":\"{event}\"}}",
+            self.start.elapsed().as_millis()
+        );
+    }
+
+    fn track(&self, present: bool) {
+        if self.track.replace(present) != present {
+            self.event(if present {
+                "track-present"
+            } else {
+                "track-empty"
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct LikeBinding {
+    serial: u64,
+    target: Option<(u64, u64, String)>,
+}
+
+impl LikeBinding {
+    fn update(&mut self, generation: u64, user: u64, track: Option<&str>) {
+        let Some(url) = track.filter(|url| user > 0 && !url.is_empty()) else {
+            self.target = None;
+            return;
+        };
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|(doc, owner, track)| *doc == generation && *owner == user && track == url)
+        {
+            return;
+        }
+        self.serial = self.serial.checked_add(1).unwrap_or(1);
+        self.target = Some((generation, user, url.to_owned()));
+    }
+
+    fn revision(&self) -> u64 {
+        self.target.as_ref().map_or(0, |_| self.serial)
+    }
+
+    fn expected(&self, generation: u64, revision: u64) -> Option<&str> {
+        self.target
+            .as_ref()
+            .filter(|(doc, _, _)| *doc == generation && revision == self.serial)
+            .map(|(_, _, url)| url.as_str())
+    }
+}
+
+pub struct Desktop {
+    history_queries: crate::panel_commands::Pending,
+    system: WindowIntegration,
+    dwm_trace: Option<Rc<DwmTrace>>,
+    panel: Option<Panel>,
+    pending: Option<Opening>,
+    opened: Option<Opened>,
+    state: Option<SiteSnapshot>,
+    cover: Option<std::sync::Arc<[u8]>>,
+    like: LikeBinding,
+    last_url: Option<String>,
+    proxy: EventLoopProxy<HostEvent>,
+    panel_profile: PathBuf,
+    panel_trace: panel::Trace,
+    serial: u64,
+    activity: Option<(u64, bool)>,
+    recap: RecapBadge,
+    english: bool,
+}
+
+impl Desktop {
+    pub fn new(
+        window: &Window,
+        panel_profile: PathBuf,
+        proxy: EventLoopProxy<HostEvent>,
+        mode: WindowMode,
+        trace_path: Option<PathBuf>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let system_proxy = proxy.clone();
+        let panel_trace = panel::Trace::new(&panel_profile);
+        let dwm_trace = trace_path.map(DwmTrace::new).transpose()?.map(Rc::new);
+        if let Some(trace) = &dwm_trace {
+            trace.event("window-created");
+        }
+        let system_trace = dwm_trace.clone();
+        let system = WindowIntegration::attach(window.hwnd(), mode, move |event| {
+            if let SystemEvent::TaskbarStage(stage) = event {
+                if let Some(trace) = &system_trace {
+                    trace.event(match stage {
+                        TaskbarStage::Created => "taskbar-created",
+                        TaskbarStage::Buttons => "thumbbar-buttons",
+                        TaskbarStage::Thumbnail => "thumbnail",
+                    });
+                }
+            } else {
+                let _ = system_proxy.send_event(HostEvent::System(event));
+            }
+        })?;
+        Ok(Self {
+            history_queries: crate::panel_commands::Pending::default(),
+            system,
+            dwm_trace,
+            panel: None,
+            pending: None,
+            opened: None,
+            state: None,
+            cover: None,
+            like: LikeBinding::default(),
+            last_url: None,
+            proxy,
+            panel_profile,
+            panel_trace,
+            serial: 0,
+            activity: None,
+            recap: RecapBadge::default(),
+            english: false,
+        })
+    }
+
+    pub fn window_shown(&self) {
+        if let Some(trace) = &self.dwm_trace {
+            trace.event("window-shown");
+        }
+        self.system.shown();
+    }
+
+    pub fn focus_panel(&self) {
+        if self.opened.is_some() {
+            if let Some(panel) = &self.panel {
+                panel.focus();
+            }
+        }
+    }
+
+    pub fn focus_top(&self, site: &WebView) {
+        if self.opened.is_some() {
+            self.focus_panel();
+        } else {
+            let _ = site.focus();
+        }
+    }
+
+    pub fn update_site(
+        &mut self,
+        access: &Access<'_>,
+        tray: &Tray,
+        url: String,
+        sync: Option<u64>,
+        state: SiteState,
+    ) {
+        if self
+            .last_url
+            .as_ref()
+            .is_some_and(|current| !same_route(current, &url))
+        {
+            self.navigation_started(access.site, access.transport);
+        }
+        let old = self.state.as_ref();
+        let old_user = old.map(|source| source.state.user);
+        if old_user != Some(state.user)
+            || !matches!(
+                (old.and_then(|s| s.state.track.as_ref()), state.track.as_ref()),
+                (Some(a), Some(b)) if a.url == b.url && a.artwork == b.artwork
+            )
+        {
+            self.cover = None;
+        }
+        if self
+            .opened
+            .as_ref()
+            .is_some_and(|open| open.user != state.user)
+        {
+            self.close(Some(access.site));
+        }
+        if let Some(user) = old_user.filter(|user| *user != state.user) {
+            access.transport.playback(user, None, None);
+        }
+        if let Some(pending) = &mut self.pending {
+            if pending.generation == access.generation && Some(pending.session) == sync {
+                pending.confirmed = Some(state.user);
+            }
+        }
+        let playing = state.track.as_ref().is_some_and(|track| track.is_playing);
+        self.english = state.english();
+        self.recap.identify(state.user, Instant::now());
+        tray.update(self.english, playing);
+        if !cfg!(feature = "qa") {
+            self.like.update(
+                access.generation,
+                state.user,
+                state.track.as_ref().map(|track| track.url.as_str()),
+            );
+        }
+        let changed = self.state.as_ref().is_none_or(|old| {
+            old.state.user != state.user
+                || old.state.track != state.track
+                || old.state.meta != state.meta
+        });
+        if changed {
+            let track = state.track.as_ref().filter(|track| !track.url.is_empty());
+            let meta = state.meta.as_ref().filter(|_| track.is_some());
+            access.transport.playback(state.user, track, meta);
+        }
+        if changed
+            || self.state.as_ref().is_some_and(|old| {
+                old.state.english() != state.english()
+                    || reduces_motion(&old.state) != reduces_motion(&state)
+            })
+        {
+            self.taskbar(&state);
+        }
+        if let (Some(_), Some(panel)) = (&self.opened, &self.panel) {
+            panel.state(&state);
+        }
+        self.last_url = Some(url);
+        self.state = Some(SiteSnapshot {
+            generation: access.generation,
+            state,
+        });
+    }
+
+    pub fn navigation_started(&mut self, site: &WebView, transport: &Transport) {
+        self.close(Some(site));
+        self.last_url = None;
+        self.like.target = None;
+        self.cover = None;
+        if let Some(old) = self.state.take() {
+            if old.state.track.is_some() {
+                transport.playback(old.state.user, None, None);
+            }
+        }
+        self.taskbar(&SiteState::default());
+    }
+
+    pub fn source_changed(&mut self, site: &WebView, transport: &Transport, url: &str) -> bool {
+        if !browser::is_music_page(url)
+            || self
+                .last_url
+                .as_ref()
+                .is_some_and(|current| !same_route(current, url))
+        {
+            self.navigation_started(site, transport);
+            self.last_url = Some(url.to_owned());
+            return browser::is_music_page(url);
+        }
+        self.last_url = Some(url.to_owned());
+        false
+    }
+
+    pub fn shortcut(
+        &mut self,
+        access: &Access<'_>,
+        shortcut: Shortcut,
+    ) -> Result<(), Box<dyn Error>> {
+        match shortcut {
+            Shortcut::Panel(kind) => self.open(access, kind, true),
+            Shortcut::ClosePanel => {
+                self.close(Some(access.site));
+                Ok(())
+            }
+            Shortcut::Incognito => {
+                let user = self
+                    .current(access.generation)
+                    .map_or(0, |state| state.user);
+                access.transport.incognito(user)?;
+                Ok(())
+            }
+            _ => browser::perform(access.site, shortcut),
+        }
+    }
+
+    pub fn open(
+        &mut self,
+        access: &Access<'_>,
+        kind: Kind,
+        toggle: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        if !browser::on_music_host(access.site) || access.generation == 0 {
+            return Ok(());
+        }
+        if self.opened.as_ref().is_some_and(|open| open.kind == kind)
+            || self.pending.as_ref().is_some_and(|open| open.kind == kind)
+        {
+            if toggle {
+                self.close(Some(access.site));
+            } else {
+                self.focus_panel();
+            }
+            return Ok(());
+        }
+        if self.opened.is_some() || self.pending.is_some() {
+            self.close(None);
+        }
+        if self.panel.is_none() {
+            let bounds =
+                crate::chrome::web_bounds(access.window.inner_size(), access.window.scale_factor());
+            self.panel = Some(Panel::create(
+                access.window,
+                bounds,
+                &self.panel_profile,
+                &self.proxy,
+                access.platform.proxy().enabled(),
+                self.panel_trace.clone(),
+            )?);
+        }
+        let now = Instant::now();
+        let had_account = self
+            .current(access.generation)
+            .is_some_and(|state| state.user != 0);
+        self.serial += 1;
+        self.pending = Some(Opening {
+            kind,
+            generation: access.generation,
+            session: self.serial,
+            confirmed: None,
+            state_by: now + Duration::from_millis(if had_account { 1500 } else { 500 }),
+            loaded_by: now + Duration::from_secs(5),
+        });
+        browser::control(access.site, Control::Sync, &json!(self.serial))?;
+        self.advance(access)
+    }
+
+    pub fn advance(&mut self, access: &Access<'_>) -> Result<(), Box<dyn Error>> {
+        let Some(pending) = &self.pending else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if pending.generation != access.generation || !browser::on_music_host(access.site) {
+            self.close(None);
+            return Ok(());
+        }
+        let Some(panel) = self.panel.as_ref().filter(|panel| panel.ready) else {
+            if now >= pending.loaded_by {
+                self.panel_trace.mark("ready-timeout");
+                self.close(None);
+                return Err("Панель не загрузилась".into());
+            }
+            return Ok(());
+        };
+        let state = self
+            .current(access.generation)
+            .filter(|state| pending.confirmed == Some(state.user));
+        if state.is_none() && now < pending.state_by {
+            return Ok(());
+        }
+        let fallback = SiteState::default();
+        let scope = Scope {
+            generation: access.generation,
+            session: pending.session,
+        };
+        if let Err(error) = panel.open(scope, pending.kind, state.unwrap_or(&fallback)) {
+            self.close(Some(access.site));
+            return Err(error);
+        }
+        self.opened = Some(Opened {
+            kind: pending.kind,
+            scope,
+            user: state.map_or(0, |state| state.user),
+        });
+        self.pending = None;
+        Ok(())
+    }
+
+    pub fn next_wake(&self) -> Option<Instant> {
+        let pending = self.pending.as_ref()?;
+        if self.panel.as_ref().is_some_and(|panel| panel.ready) {
+            Some(pending.state_by)
+        } else {
+            Some(pending.loaded_by)
+        }
+    }
+
+    pub fn close(&mut self, focus: Option<&WebView>) {
+        self.history_queries.clear();
+        self.pending = None;
+        if self.opened.take().is_some() {
+            if let Some(panel) = &self.panel {
+                panel.close(focus);
+            }
+        }
+    }
+
+    pub fn resize(&self, bounds: Rect) {
+        if let Some(panel) = &self.panel {
+            panel.resize(bounds);
+        }
+    }
+
+    pub fn clear_playback(&self, access: &Access<'_>) {
+        if let Some(state) = self.current(access.generation) {
+            access.transport.playback(state.user, None, None);
+        }
+    }
+
+    pub fn restore_playback(&self, access: &Access<'_>) {
+        if let Some(state) = self.current(access.generation) {
+            let track = state.track.as_ref().filter(|track| !track.url.is_empty());
+            access.transport.playback(
+                state.user,
+                track,
+                state.meta.as_ref().filter(|_| track.is_some()),
+            );
+        }
+    }
+
+    pub fn handle(&mut self, access: &Access<'_>, message: Message) -> Result<(), Box<dyn Error>> {
+        if matches!(message, Message::Ready) {
+            if let Some(panel) = &mut self.panel {
+                panel.ready = true;
+            }
+            self.advance(access)?;
+            return Ok(());
+        }
+        let valid = self
+            .opened
+            .as_ref()
+            .map(|open| open.scope)
+            .is_some_and(|scope| {
+                scope.generation == access.generation && Some(scope.session) == message.session()
+            });
+        if !valid {
+            return Ok(());
+        }
+        if !browser::on_music_host(access.site) {
+            self.close(None);
+            return Ok(());
+        }
+        match message {
+            Message::Close { .. } => self.close(Some(access.site)),
+            Message::Apply { key, value, .. } => {
+                if site_state::valid_setting(&key, &value) {
+                    browser::control(
+                        access.site,
+                        Control::Apply,
+                        &json!({ "key": key, "value": value }),
+                    )?;
+                }
+            }
+            Message::Action { command, data, .. } => run_action(access.site, command, &data)?,
+            Message::Ready => {}
+        }
+        Ok(())
+    }
+
+    pub fn panel_request(
+        &mut self,
+        access: &mut Access<'_>,
+        request: panel::Request,
+    ) -> Option<PanelExit> {
+        let scope = self
+            .opened
+            .as_ref()
+            .map(|open| open.scope)
+            .filter(|scope| {
+                scope.generation == access.generation && scope.session == request.session
+            })?;
+        if !browser::on_music_host(access.site) {
+            self.close(None);
+            return None;
+        }
+        self.request(access, scope, request.id, &request.channel, request.args)
+    }
+
+    pub fn history_result(&mut self, generation: u64, reply: crate::panel_commands::ResultMessage) {
+        if let Some(open) = self
+            .opened
+            .as_ref()
+            .filter(|o| o.kind == Kind::History && o.scope.generation == generation)
+        {
+            if let Some(result) = self.history_queries.finish(open.scope, open.user, reply) {
+                self.reply(open.scope, &result);
+            }
+        }
+    }
+
+    fn request(
+        &mut self,
+        access: &mut Access<'_>,
+        scope: Scope,
+        id: u64,
+        channel: &str,
+        args: Box<RawValue>,
+    ) -> Option<PanelExit> {
+        if !(1..=MAX_SAFE_INT).contains(&id) || !args.get().starts_with('[') || channel.len() > 128
+        {
+            return None;
+        }
+        let user = self
+            .opened
+            .as_ref()
+            .filter(|open| open.scope == scope)
+            .map_or(0, |open| open.user);
+        let failure = if matches!(channel, "history:play" | "history:lookup") {
+            if self
+                .opened
+                .as_ref()
+                .is_some_and(|open| open.kind == Kind::History)
+            {
+                if let Some(query) =
+                    self.history_queries
+                        .begin(scope, user, id, channel == "history:play", &args)
+                {
+                    if browser::control(access.site, Control::HistoryQuery, &query).is_ok() {
+                        return None;
+                    }
+                }
+            }
+            Err("invalid-history-request")
+        } else if channel == "panel:install-update" {
+            if !cfg!(feature = "qa")
+                && args.get() == "[]"
+                && self
+                    .opened
+                    .as_ref()
+                    .is_some_and(|open| open.kind == Kind::Settings)
+            {
+                return Some(PanelExit::Update(InstallRequest { scope, id }));
+            }
+            Err("update-unavailable")
+        } else if matches!(channel, "panel:open-file" | "panel:export-file") {
+            // Локальная панель выбирает действие. Путь задаёт только диалог Windows.
+            if cfg!(feature = "qa")
+                || args.get() != "[]"
+                || !self
+                    .opened
+                    .as_ref()
+                    .is_some_and(|open| open.kind == Kind::Settings)
+            {
+                Err("file-dialog-unavailable")
+            } else {
+                let english = self
+                    .current(access.generation)
+                    .is_some_and(SiteState::english);
+                let (command, path) = if channel == "panel:open-file" {
+                    (
+                        "desktop:open-file",
+                        crate::platform::files::choose_archive(access.window.hwnd(), english),
+                    )
+                } else {
+                    (
+                        "desktop:export-file",
+                        crate::platform::files::save_archive(access.window.hwnd(), english),
+                    )
+                };
+                match path {
+                    Ok(None) => Ok(json!({"cancelled":true})),
+                    Err(code) => Err(code),
+                    Ok(Some(file)) => {
+                        if let Ok(args) = serde_json::value::to_raw_value(&[file]) {
+                            access
+                                .transport
+                                .panel_request(scope, id, user, command, args);
+                            return None;
+                        }
+                        Err("invalid-file")
+                    }
+                }
+            }
+        } else if channel == "history:recap-copy" {
+            if user == 0 {
+                Err("authorization-required")
+            } else if cfg!(feature = "qa") {
+                Err("qa-blocked")
+            } else {
+                clipboard::copy_recap(access.window, &args).map(|()| Value::Bool(true))
+            }
+        } else if channel.starts_with("platform:") {
+            if args.get().len() > 16_384 {
+                Err("invalid-arguments")
+            } else if let Ok(args) = serde_json::from_str::<Vec<Value>>(args.get()) {
+                let restart = match channel {
+                    "platform:switch" => Some("platform:switch"),
+                    "platform:proxy" => Some("platform:proxy"),
+                    _ => None,
+                };
+                if let Some(channel) = restart.filter(|_| !cfg!(feature = "qa")) {
+                    return Some(PanelExit::Network(NetworkChange {
+                        channel,
+                        args,
+                        scope,
+                        id,
+                    }));
+                }
+                access
+                    .platform
+                    .request(channel, &args)
+                    .map(|reply| reply.value)
+                    .map_err(|error| error.code())
+            } else {
+                Err("invalid-arguments")
+            }
+        } else if is_account_channel(channel) && user == 0 {
+            Err("authorization-required")
+        } else if is_account_channel(channel) || is_desktop_channel(channel) {
+            access
+                .transport
+                .panel_request(scope, id, user, channel, args);
+            return None;
+        } else {
+            Err("unknown-channel")
+        };
+        self.reply(scope, &transport::panel_reply(id, failure));
+        None
+    }
+
+    pub fn reply(&self, scope: Scope, message: &str) {
+        if self.opened.as_ref().is_some_and(|open| open.scope == scope) {
+            if let Some(panel) = &self.panel {
+                panel.reply(message);
+            }
+        }
+    }
+
+    pub fn incognito_result(&self, access: &Access<'_>, enabled: Option<bool>) -> &'static str {
+        if let Some(enabled) = enabled {
+            if self
+                .opened
+                .as_ref()
+                .is_some_and(|open| open.scope.generation == access.generation)
+                && browser::on_music_host(access.site)
+            {
+                if let Some(panel) = &self.panel {
+                    panel.incognito(enabled);
+                }
+            }
+        }
+        let english = self
+            .current(access.generation)
+            .is_some_and(SiteState::english);
+        match (enabled, english) {
+            (Some(true), false) => "Инкогнито включено",
+            (Some(false), false) => "Инкогнито выключено",
+            (None, false) => "Не удалось изменить режим инкогнито",
+            (Some(true), true) => "Incognito on",
+            (Some(false), true) => "Incognito off",
+            (None, true) => "Could not change incognito mode",
+        }
+    }
+
+    pub fn system(
+        &mut self,
+        access: &Access<'_>,
+        event: SystemEvent,
+    ) -> Result<(), Box<dyn Error>> {
+        match event {
+            SystemEvent::Taskbar(TaskbarAction::Like { revision }) => {
+                if !cfg!(feature = "qa") {
+                    if let Some(expected) = self.like.expected(access.generation, revision) {
+                        browser::control(access.site, Control::Like, &json!(expected))?;
+                    }
+                }
+            }
+            SystemEvent::Taskbar(action) => {
+                let playback = match action {
+                    TaskbarAction::Previous => OpenAction::Previous,
+                    TaskbarAction::Toggle => OpenAction::Toggle,
+                    TaskbarAction::Next => OpenAction::Next,
+                    TaskbarAction::Like { .. } => unreachable!(),
+                };
+                browser::perform(access.site, Shortcut::Open(playback))?;
+            }
+            SystemEvent::Wake => browser::control(access.site, Control::Resume, &Value::Null)?,
+            SystemEvent::Suspend => {}
+            SystemEvent::TaskbarStage(_) => {}
+            SystemEvent::Activity { idle_ms, locked } => {
+                let next = (idle_ms, locked);
+                if self.activity != Some(next) {
+                    self.activity = Some(next);
+                    let user = self
+                        .current(access.generation)
+                        .map_or(0, |state| state.user);
+                    access.transport.notify(user, "desktop:idle", &next);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn signed_in(&self, generation: u64) -> bool {
+        self.current(generation).is_some_and(|state| state.user > 0)
+    }
+
+    fn current(&self, generation: u64) -> Option<&SiteState> {
+        self.state
+            .as_ref()
+            .filter(|source| source.generation == generation)
+            .map(|source| &source.state)
+    }
+
+    pub fn english(&self) -> bool {
+        self.english
+    }
+
+    pub fn paused_for_update(&self, generation: u64) -> bool {
+        self.pending.is_none()
+            && self.opened.is_none()
+            && self.current(generation).is_some_and(|state| {
+                state.user != 0 && state.track.as_ref().is_none_or(|track| !track.is_playing)
+            })
+    }
+
+    pub fn recap_visible(&self, generation: u64) -> bool {
+        self.recap
+            .visible(self.current(generation).map(|state| state.user))
+    }
+
+    pub fn recap_pending(&mut self, user: u64, pending: bool) {
+        self.recap.update(user, pending, Instant::now());
+    }
+
+    pub fn recap_seen(&mut self, user: u64) {
+        self.recap.seen(user, Instant::now());
+    }
+
+    pub fn recap_tick(&mut self, access: &Access<'_>) {
+        let current = self.current(access.generation).map(|state| state.user);
+        if let Some(user) = self.recap.check(Instant::now(), current) {
+            access
+                .transport
+                .notify(user, "history:init", &[] as &[Value; 0]);
+        }
+    }
+
+    pub fn recap_wake(&self) -> Option<Instant> {
+        self.recap.next
+    }
+
+    pub fn cover(&mut self, user: u64, url: &str, artwork: &str, rgba: std::sync::Arc<[u8]>) {
+        let Some(snapshot) = &self.state else { return };
+        let state = &snapshot.state;
+        if state.user == user
+            && state
+                .track
+                .as_ref()
+                .is_some_and(|t| t.url == url && t.artwork == artwork)
+        {
+            self.cover = Some(rgba);
+            self.taskbar(&state.clone());
+        }
+    }
+
+    fn taskbar(&mut self, state: &SiteState) {
+        if let Some(trace) = &self.dwm_trace {
+            trace.track(state.track.is_some());
+        }
+        let taskbar = if let Some(track) = &state.track {
+            TaskbarState {
+                revision: self.like.revision(),
+                english: state.english(),
+                reduce_motion: reduces_motion(state),
+                title: track.title.clone(),
+                artist: track.author.clone(),
+                cover: self.cover.clone(),
+                time: seconds(&track.elapsed),
+                duration: seconds(&track.duration),
+                playing: track.is_playing,
+                liked: track.is_liked,
+                can_play: true,
+                can_prev: true,
+                can_next: true,
+                can_like: self.like.revision() != 0,
+            }
+        } else {
+            TaskbarState {
+                english: state.english(),
+                reduce_motion: reduces_motion(state),
+                ..TaskbarState::default()
+            }
+        };
+        self.system.update(taskbar);
+    }
+}
+
+fn reduces_motion(state: &SiteState) -> bool {
+    state.settings.get("reduceMotion").and_then(Value::as_bool) == Some(true)
+}
+
+fn seconds(value: &str) -> f64 {
+    value
+        .split(':')
+        .try_fold(0u64, |total, part| {
+            total.checked_mul(60)?.checked_add(part.parse().ok()?)
+        })
+        .unwrap_or(0) as f64
+}
+
+fn same_route(one: &str, other: &str) -> bool {
+    match (Url::parse(one), Url::parse(other)) {
+        (Ok(one), Ok(other)) => {
+            one.origin() == other.origin()
+                && one.path() == other.path()
+                && one.query() == other.query()
+        }
+        _ => false,
+    }
+}
+
+fn is_account_channel(channel: &str) -> bool {
+    channel.starts_with("history:")
+        || matches!(
+            channel,
+            "soundcloud:wave-exclusions:load" | "soundcloud:wave-exclusions:set"
+        )
+}
+
+fn is_desktop_channel(channel: &str) -> bool {
+    matches!(
+        channel,
+        "desktop:get"
+            | "desktop:set"
+            | "desktop:presence"
+            | "desktop:diagnostics"
+            | "desktop:backup"
+            | "desktop:backups"
+            | "desktop:restore"
+            | "desktop:updates"
+    )
+}
+
+fn run_action(site: &WebView, command: panel::Action, data: &Value) -> Result<(), Box<dyn Error>> {
+    match command {
+        panel::Action::Navigate => {
+            if data.as_str().is_some_and(|path| {
+                site_state::valid_action_path(path, 1)
+                    && browser::is_music_page(&format!("https://soundcloud.com{path}"))
+            }) {
+                browser::control(site, Control::Navigate, data)?;
+            }
+        }
+        panel::Action::Reload => browser::control(site, Control::Reload, &Value::Null)?,
+        panel::Action::RefreshMarks => browser::control(site, Control::RefreshMarks, &Value::Null)?,
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_like_cannot_follow_a_track_or_account_change() {
+        let mut bind = LikeBinding::default();
+        bind.update(1, 21, Some("/artist/first"));
+        let first = bind.revision();
+        bind.update(1, 21, Some("/artist/first"));
+        assert_eq!(bind.expected(1, first), Some("/artist/first"));
+        bind.update(1, 21, Some("/artist/second"));
+        let second = bind.revision();
+        assert_eq!(bind.expected(1, first), None);
+        assert_eq!(bind.expected(1, second), Some("/artist/second"));
+        bind.update(1, 22, Some("/artist/second"));
+        assert_eq!(bind.expected(1, second), None);
+        let third = bind.revision();
+        assert_eq!(bind.expected(2, third), None);
+        bind.update(2, 0, None);
+        assert_eq!(bind.revision(), 0);
+    }
+}
+#[test]
+fn recap_only_shows_for_the_current_owner_and_checks_infrequently() {
+    let start = Instant::now();
+    let mut recap = RecapBadge::default();
+    recap.identify(1, start);
+    assert_eq!(recap.check(start, Some(1)), None);
+    let check_at = start + Duration::from_secs(15);
+    assert_eq!(recap.check(check_at, Some(1)), Some(1));
+    recap.update(1, true, check_at);
+    assert!(recap.visible(Some(1)));
+    assert!(!recap.visible(None));
+    recap.identify(2, check_at);
+    recap.update(1, true, check_at);
+    assert!(!recap.visible(Some(2)));
+    assert_eq!(recap.check(check_at, Some(2)), None);
+    recap.update(2, true, check_at);
+    recap.seen(2, check_at);
+    assert!(!recap.visible(Some(2)));
+    assert_eq!(recap.check(check_at, Some(2)), Some(2));
+    assert_eq!(
+        recap.check(check_at + Duration::from_secs(600), Some(2)),
+        None
+    );
+}
