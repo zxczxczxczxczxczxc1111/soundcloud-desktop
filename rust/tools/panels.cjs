@@ -40,6 +40,61 @@ function adaptHistory(source) {
         ["        if (data.path) return play(data.path, data.id);", "        if (event.isTrusted && data.path) return play(data.path, data.id);"],
         ["    document.addEventListener('keydown', (event) => {\n", "    document.addEventListener('keydown', (event) => {\n        if (!event.isTrusted) return;\n"],
         ["        state.query = event.target.value.trim();", "        state.query = event.target.value.trim().slice(0, 250);\n        searchToken++;"],
+        ["            searchEmpty: 'Ничего не нашлось',", "            searchEmpty: 'Ничего не нашлось',\n            searchFailed: 'Поиск по истории не удался',"],
+        ["            searchEmpty: 'Nothing found',", "            searchEmpty: 'Nothing found',\n            searchFailed: 'Could not search history',"],
+        ["    function renderResults() {\n        const list", `    function renderResults() {
+        if (searchFailed) return '<p class="empty">' + esc(T.searchFailed) + '<br><button class="link" data-act="search-retry">' + esc(T.retry) + '</button></p>';
+        const list`],
+        [`    let searchToken = 0;
+    async function loadResults() {
+        const token = ++searchToken;
+        const rows = await api.invoke('history:search', state.query);
+        if (token === searchToken) state.results = Array.isArray(rows) ? rows : [];
+    }`, `    let searchToken = 0, searchFailed = false;
+    async function loadResults() {
+        const token = ++searchToken;
+        try {
+            const rows = await api.invoke('history:search', state.query);
+            if (token !== searchToken || !panelActive()) return;
+            if (!Array.isArray(rows)) throw new Error('Пустой ответ поиска');
+            state.results = rows;
+            searchFailed = false;
+        } catch (error) {
+            if (token !== searchToken || !panelActive()) return;
+            console.error('Поиск не удался:', error);
+            state.results = [];
+            searchFailed = true;
+        }
+    }`],
+        [`            if (state.query) {
+                try {
+                    await loadResults();
+                } catch (error) {
+                    console.error('Поиск не удался:', error);
+                    state.results = [];
+                }
+            }`, "            if (state.query) await loadResults();"],
+        ["        if (data.act === 'recap') return openRecap();", "        if (data.act === 'recap') return openRecap();\n        if (data.act === 'search-retry') {\n            await loadResults();\n            return render(false);\n        }"],
+        ["                q.value = '';\n                state.query = '';", "                q.value = '';\n                state.query = '';\n                searchToken++;\n                window.clearTimeout(searchTimer);"],
+        ["    async function loadOverview() {\n        state.overview = await api.invoke('history:overview', periodFrom(), addDays(today(), 1));\n        if (!state.overview) throw new Error('Пустой ответ обзора');\n    }",
+            "    let reloadToken = 0, dayToken = 0, waveToken = 0;\n    async function loadOverview() {\n        const overview = await api.invoke('history:overview', periodFrom(), addDays(today(), 1));\n        if (!overview) throw new Error('Пустой ответ обзора');\n        return overview;\n    }"],
+        ["    async function loadWave() {\n        try {", "    async function loadWave() {\n        const token = ++waveToken;\n        try {"],
+        ["            if (!data) throw new Error('Пустой ответ замера волны');", "            if (token !== waveToken || !panelActive()) return;\n            if (!data) throw new Error('Пустой ответ замера волны');"],
+        ["            console.error('Замер волны не загружен:', error);", "            if (token !== waveToken || !panelActive()) return;\n            console.error('Замер волны не загружен:', error);"],
+        ["    async function loadDay(start) {\n        const data = await api.invoke('history:day', start, addDays(start, 1));", "    async function loadDay(start) {\n        const token = ++dayToken;\n        const data = await api.invoke('history:day', start, addDays(start, 1));\n        if (token !== dayToken || !panelActive()) return false;"],
+        ["        state.day = data;\n    }", "        state.day = data;\n        return true;\n    }"],
+        ["    async function reload(first) {\n        try {", "    async function reload(first) {\n        const token = ++reloadToken;\n        const current = () => token === reloadToken && panelActive();\n        dayToken++;\n        waveToken++;\n        try {"],
+        ["            await Promise.all([loadOverview(), first ? loadTaste() : Promise.resolve(), state.waveOpen ? loadWave() : Promise.resolve()]);",
+            "            const [overview] = await Promise.all([loadOverview(), first ? loadTaste() : Promise.resolve(), state.waveOpen ? loadWave() : Promise.resolve()]);\n            if (!current()) return false;\n            state.overview = overview;"],
+        ["            await loadDay(inside ? state.selected : today());", "            const selected = await loadDay(inside ? state.selected : today());\n            if (!current()) return false;"],
+        ["            if ((first || !inside) && !state.day.rows.length", "            if (selected && (first || !inside) && !state.day.rows.length"],
+        ["            if (state.query) await loadResults();\n            state.failed = false;", "            if (state.query) await loadResults();\n            if (!current()) return false;\n            state.failed = false;"],
+        ["            console.error('История не загружена:', error);", "            if (!current()) return false;\n            console.error('История не загружена:', error);"],
+        ["        state.loaded = true;\n    }\n\n    let playRequest", "        state.loaded = true;\n        return true;\n    }\n\n    let playRequest"],
+        ["            await reload(false);\n            return render(true);", "            if (await reload(false)) return render(true);\n            return;"],
+        ["                await loadDay(Number(data.day));", "                if (!await loadDay(Number(data.day))) return;"],
+        ["                await loadDay(dayStart(wave.from + index * wave.binHours * 3600000));", "                if (!await loadDay(dayStart(wave.from + index * wave.binHours * 3600000))) return;"],
+        ["        await reload(false);\n        render(true);", "        if (await reload(false)) render(true);"],
         ["    const playingKey = (rows) => {\n        const found = state.nowId ? rows.find((r) => r.id === state.nowId) : null;", "    const playingKey = (rows) => {\n        const found = state.nowId ? rows.find((r) => typeof state.nowId === 'string' ? r.path === state.nowId : r.id === state.nowId) : null;"],
         ["        const next = typeof id === 'number' && id > 0 ? id : 0;", "        const next = typeof id === 'string' || (typeof id === 'number' && id > 0) ? id : 0;"],
         ["            state.nowId = typeof init.playing === 'number' && init.playing > 0 ? init.playing : 0;", "            state.nowId = typeof init.playing === 'string' || (typeof init.playing === 'number' && init.playing > 0) ? init.playing : 0;"],

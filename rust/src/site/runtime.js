@@ -4,6 +4,7 @@ var scMatchesOwner;
 var scRecapIdentity;
 var scSiteSubscribeUser;
 var scWakeAfterSleep;
+var scInstallWaveCheckpoint;
 async function scUser(fresh = false) {
     return scSiteReadUser ? scSiteReadUser(fresh) : 0;
 }
@@ -36,13 +37,15 @@ function scSubscribeUser(listener) {
 
     let activeBody, waveOwner = 0, failedOwner = 0, waveRetryAt = 0, currentOptions, settingsUnsubscribe;
     let style, sheet, lastCss, lastFrameCss, radar;
-    let mediaTrack, wavePreferences;
+    let mediaTrack, wavePreferences, waveCheckpoint;
     let timer, scheduled = false, suspended = false;
     let checkpointing = false, checkpointUser = 0, hiddenProof;
     let siteApi, moduleRetryAt = 0;
     const newIdentity = (profile = '') => ({ profile, id: 0, until: 0, checkedAt: 0, failures: 0, pending: null });
     let identity = newIdentity();
     const now = () => Date.now();
+
+    scInstallWaveCheckpoint = save => { waveCheckpoint = save; };
 
     scSiteSubscribeUser = listener => {
         if (typeof listener !== 'function') return () => {};
@@ -110,7 +113,7 @@ function scSubscribeUser(listener) {
     scMatchesOwner = user => {
         if (!userId(user) || suspended || !activeBody || activeBody !== document.body || !allowed() || waveOwner !== user) return false;
         const account = readIdentity();
-        return account.id === user && account.profile === profileOnPage();
+        return account.id === user;
     };
 
     function findSiteApi() {
@@ -183,10 +186,13 @@ function scSubscribeUser(listener) {
 
     async function backend(channel, args) {
         if (!allowed()) throw new Error('Возможность недоступна на этой странице');
+        const saving = channel === 'soundcloud:library:saveSession';
+        const fence = saving ? scSnapshotFences.get(args[0]) : undefined;
         const user = await scUser();
         if (!userId(user) || (needsUserArgument(channel) && args[0] !== user) || !allowed()) {
             throw new Error('Нет доступа к библиотеке');
         }
+        if (saving && fence !== scSnapshotFences.get(user)) return false;
         if (channel === 'soundcloud:radar:state') {
             if (radar?.getState().updated && waveOwner === user) return radar.getState();
             return scRequest(user, channel, [radarSchedule()]);
@@ -301,6 +307,7 @@ function scSubscribeUser(listener) {
 
     function stopWave() {
         waveOwner = 0;
+        waveCheckpoint = undefined;
         radar?.stop();
         radar = undefined;
         try {
@@ -373,6 +380,13 @@ function scSubscribeUser(listener) {
         checkpointing = true;
         checkpointUser = activeBody && allowed() && !suspended && verified?.id === waveOwner ? waveOwner : 0;
         try {
+            if (checkpointUser && waveCheckpoint) {
+                try {
+                    waveCheckpoint(checkpointUser);
+                } catch {
+                    console.warn('Не удалось сохранить очередь при переходе');
+                }
+            }
             stopPage();
         } finally {
             checkpointUser = 0;
@@ -559,7 +573,10 @@ function scSubscribeUser(listener) {
         hiddenProof = document.hidden && account.id && account.until > now()
             ? { profile: account.profile, id: account.id, expires: now() + 750 } : undefined;
         identity = { ...account, until: 0, pending: null };
-        if (!document.hidden) scheduleRefresh();
+        if (!document.hidden) {
+            void scUser();
+            scheduleRefresh();
+        }
     }
 
     function onLibraryClick(event) {

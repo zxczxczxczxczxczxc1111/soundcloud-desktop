@@ -242,8 +242,10 @@ test('queue edits act on the published view, skip closed entries, and preserve r
     const { q, state, deck, advance, queueLog, setQueue } = fixture(t, { snapshot });
     const first = state();
     assert.equal(first.id, 21);
+    assert.equal(first.tracks[0].path, '/artist/first');
     assert.equal(first.tracks[2].title, 'Недоступный трек');
     assert.equal(first.tracks[2].disabled, true);
+    assert.equal(first.tracks[2].path, '');
     advance(250);
     assert.equal(state().tracks, first.tracks);
     assert.equal(state().order, first.order);

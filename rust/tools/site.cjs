@@ -29,8 +29,60 @@ function compiledModule(text, returned, before = '') {
     return `(() => {\nconst exports = {};\n${before}\n${withoutMap(text)}\nreturn ${returned};\n})()`;
 }
 
+function watchSpa(script, listener, refresh) {
+    const add = "window.addEventListener('popstate', " + listener + ");";
+    const remove = "window.removeEventListener('popstate', " + listener + ");";
+    return once(once(script, add, add + "\n    window.navigation?.addEventListener('currententrychange', " + refresh + ");"),
+        remove, remove + "\n        window.navigation?.removeEventListener('currententrychange', " + refresh + ");");
+}
+
+function adaptHomeScript(script) {
+    script = watchSpa(script, 'schedule', 'schedule');
+    script = once(script, '    function update() {', `    let legacyHome = null;
+    const shelfTitles = new MutationObserver(records => {
+        if (records.some(({ target }) => target.parentElement?.closest('.mixedSelectionModule__titleText'))) schedule();
+    });
+    function update() {`);
+    script = once(script, '        if (!home)\n            return;', `        const nextHome = home
+            ? document.querySelector('.l-content .modular-home-mixed-selection:not(.latestUpload)') : null;
+        if (legacyHome !== nextHome) {
+            shelfTitles.disconnect();
+            legacyHome = nextHome;
+            if (legacyHome) shelfTitles.observe(legacyHome, { subtree: true, characterData: true });
+        }
+        if (!home) return;`);
+    script = once(script, "li.mixedModularHome__item:not([data-sc-shelf])", "li.mixedModularHome__item");
+    script = once(script, `            const shelf = title && shelves.find(([, pattern]) => pattern.test(title));
+            // Новые полки сайта управляются общим переключателем, независимо от их заголовка.
+            if (title)
+                item.setAttribute('data-sc-shelf', shelf ? shelf[0] : 'other');`,
+        `            if (!title) continue;
+            const shelf = shelves.find(([, english, , russian]) => english.test(title) || russian.test(title));
+            const key = shelf ? shelf[0] : 'other';
+            if (item.getAttribute('data-sc-shelf') !== key) item.setAttribute('data-sc-shelf', key);`);
+    return once(script, '        observer.disconnect();', '        observer.disconnect();\n        shelfTitles.disconnect();');
+}
+
 function adaptWaveScript(script, quiet) {
     const replacements = [
+        ['    const save = () => persist(true);', `    let checkpointed = false;
+    const checkpoint = write => {
+        if (!restored || restoring || checkpointed) return false;
+        const snapshot = host.snapshot();
+        checkpointed = !!snapshot && write(snapshot);
+        return checkpointed;
+    };
+    const save = () => persist(true);`],
+        ['    async function persist(force) {', '    async function persist(force) {\n        if (checkpointed) return;'],
+        ['if (id && !await host.library.saveSession(id, snapshot))',
+            'if (!checkpointed && id && !await host.library.saveSession(id, snapshot))'],
+        ['return { ready, add, addMany, addFuture, toggle, save, tick, dispose };',
+            'return { ready, add, addMany, addFuture, toggle, save, checkpoint, tick, dispose };'],
+        ['host.__scSaveSession = () => queueControls.save();', `host.__scSaveSession = () => queueControls.save();
+    if (typeof scInstallWaveCheckpoint === 'function') {
+        scInstallWaveCheckpoint(user => queueControls.checkpoint(snapshot =>
+            scCheckpoint(user, 'soundcloud:library:saveSession', [user, snapshot])));
+    }`],
         ['"quiet":' + JSON.stringify(quiet), '"quiet":options'],
         ['"resume":false', '"language":language,"resume":typeof scResumePlayback === "function" && scResumePlayback()'],
         ["const T = config.texts[host.__scSiteTranslation?.language === 'ru' ? 'ru' : 'en'];", 'const T = config.texts[config.language];'],
@@ -62,7 +114,7 @@ function adaptWaveScript(script, quiet) {
             "node.dataset.card = String(index);\n        node.dataset.kind = kind;\n        node.classList.toggle('on', playing);"],
         ["'#sc-wave .scw-card-open{display:block;width:100%;min-width:0;text-align:left}',",
             `'#sc-wave .scw-card-open{display:block;width:100%;min-width:0;text-align:left}',
-        '#sc-wave .scw-card[data-kind="moment"] .scw-face b{font-size:clamp(10px,12cqi,23px);text-wrap:balance;overflow-wrap:anywhere}',
+        '#sc-wave .scw-card[data-kind="moment"] .scw-face b{font-size:clamp(8px,10.5cqi,23px);text-wrap:balance;overflow-wrap:anywhere}',
         '@media(max-width:520px){#sc-wave .scw-card-over{container-type:inline-size}#sc-wave .scw-card .scw-card-play{right:4px;bottom:4px;width:clamp(24px,44cqi,32px);height:auto;aspect-ratio:1}#sc-wave .scw-card-play svg{width:14px;height:14px}}',`],
         ['const cut = (node) => !!node && node.scrollWidth > node.clientWidth + 1;',
             'const cut = (node) => !!node && (node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1);'],
@@ -123,6 +175,39 @@ function adaptWaveScript(script, quiet) {
         if (!guard()) return 'superseded';
         player.playCurrent({ userInitiated: true });
         return 'played';`],
+        ['    host.__scOpenTrack = openTrack;', `    host.__scOpenTrack = openTrack;
+    const unbindHistoryQueue = typeof scBindHistoryQueue === 'function'
+        ? scBindHistoryQueue(async (path, next, guard) => {
+            if (disposed || !guard()) return 'superseded';
+            if (!scCleanPath(path, true)) return 'unavailable';
+            const currentPlayer = player;
+            const queue = currentPlayer?.getQueue();
+            const index = currentPlayer?.getQueueState()?.currentIndex;
+            const item = currentPlayer?.getCurrentQueueItem();
+            const sound = currentPlayer?.getCurrentSound();
+            if (!api || !SoundModel || !currentPlayer || !queue || !Number.isSafeInteger(index) || index < 0 ||
+                !item || !sound || item.sound !== sound || currentPlayer.getState('globalPlayLock') ||
+                !scMusicUrl(sound.attributes?.permalink_url, true) || sound.isBlocked?.() ||
+                sound.isPlayable?.() === false || sound.isSnippetized?.()) return 'not-ready';
+            const stillCurrent = () => !disposed && guard() && player === currentPlayer &&
+                player.getQueue() === queue && player.getQueueState()?.currentIndex === index &&
+                player.getCurrentQueueItem() === item && player.getCurrentSound() === sound &&
+                !player.getState('globalPlayLock');
+            const url = 'https://soundcloud.com' + path;
+            try {
+                const track = asTrack(await resolveUrl(url));
+                if (!stillCurrent()) return 'superseded';
+                const permalink = typeof track?.permalink_url === 'string' ? track.permalink_url.toLowerCase() : '';
+                if (!Number.isSafeInteger(track?.id) || track.id < 1 ||
+                    (track.kind != null && track.kind !== 'track') ||
+                    (track.sharing != null && track.sharing !== 'public') ||
+                    (permalink !== url.toLowerCase() && permalink !== url.toLowerCase() + '/')) return 'unavailable';
+                return queueControls.addFuture(track, next, stillCurrent);
+            } catch {
+                return stillCurrent() ? 'failed' : 'superseded';
+            }
+        }) : null;`],
+        ['        delete host.__scOpenTrack;', '        unbindHistoryQueue?.();\n        delete host.__scOpenTrack;'],
         ['host.__scResolveTracks = async (ids) => {\n        if (!api || !Array.isArray(ids))',
             'host.__scResolveTracks = async (ids, guard = () => true) => {\n        if (!api || disposed || !Array.isArray(ids) || !guard())'],
         [`for (const track of collection(await call('trackBatch', {}, { ids: part.join(',') })).map(asTrack)) {
@@ -148,7 +233,8 @@ function adaptWaveScript(script, quiet) {
     ]) replacements.push([`const ${constant} = '${key}';`,
         `const ${constant} = scWavePreferenceKey(owner, '${key}');`]);
     for (const [before, after] of replacements) script = once(script, before, after);
-    return script;
+    // У обычной SPA-навигации нет popstate. Отдельная подписка не помечает переход как «Назад».
+    return watchSpa(script, 'onPop', 'scheduleMount');
 }
 
 module.exports = function buildSite({ legacy, source }) {
@@ -240,7 +326,7 @@ const scLegacySite = (() => {
             const ${electronName.text} = { ipcRenderer };
             return ${apiObject.getText(preload)};
         },
-        homePage() { ${home.homePageScript(() => true)} },
+        homePage() { ${adaptHomeScript(home.homePageScript(() => true))} },
         motion: ${booleanScript(makeMotion, 'reduce')},
         shuffle: ${booleanScript(makeShuffle, 'enabled')},
         wave(options, language, owner) { ${wave} },

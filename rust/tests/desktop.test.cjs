@@ -20,7 +20,7 @@ function fixture() {
         crypto, URL, URLSearchParams, TextEncoder, setTimeout, clearTimeout, SC_NONCE: 'test',
         navigator: { userActivation: { isActive: true } }, scSettings: () => ({ siteLanguage: 'ru' }),
         addEventListener(name, fn) { handlers[name] = fn; },
-        scUser: async () => active, scOpenPanel: key => signal.push(key)
+        scUser: async () => active, scMatchesOwner: user => active === user, scOpenPanel: key => signal.push(key)
     });
     vm.runInContext('const window = globalThis;\n' + glue, ctx);
     return {
@@ -107,6 +107,41 @@ test('при уходе без ожидания отправляется тол�
     assert(!f.ctx.scCheckpoint(11, add, [11, [22]]));
 });
 
+test('при переходе сохраняется только полная непустая очередь подтверждённого владельца', () => {
+    const f = fixture();
+    const channel = 'soundcloud:library:saveSession';
+    const snapshot = { version: 1, index: 0, items: [{ track: { id: 7 } }] };
+    assert(!f.ctx.scCheckpoint(11, channel, [11, { ...snapshot, items: [] }]));
+    assert(!f.ctx.scCheckpoint(11, channel, [11, { ...snapshot, progress: true }]));
+    assert(!f.ctx.scCheckpoint(12, channel, [12, snapshot]));
+    f.ctx.location = new URL('https://soundcloud.com/settings');
+    assert(!f.ctx.scCheckpoint(11, channel, [11, snapshot]));
+    f.ctx.location = new URL('https://soundcloud.com/discover');
+    assert(f.ctx.scCheckpoint(11, channel, [11, snapshot]));
+    assert.deepEqual(f.requests[0].args, [11, { ...snapshot, snapshotId: f.requests[0].id }]);
+});
+
+test('запоздалое сохранение не обгоняет снимок при переходе и не возвращает устаревший id', async () => {
+    const f = fixture();
+    const channel = 'soundcloud:library:saveSession';
+    const snap = id => ({ version: 1, index: 0, items: [{ track: { id } }] });
+    const replace = snapshot => f.ctx.scRequest(11, channel, [11, snapshot]);
+    const alreadySent = replace(snap(1));
+    await turn();
+    let release;
+    f.ctx.scUser = () => new Promise(resolve => { release = resolve; });
+    const pending = replace(snap(2));
+    assert(f.ctx.scCheckpoint(11, channel, [11, snap(3)]));
+    f.ctx.scUser = async () => 11;
+    release(11);
+    assert.equal(await pending, false);
+    f.answer(0, true);
+    assert.equal(await alreadySent, true);
+    assert.equal(await replace({ progress: true }), false);
+    assert.deepEqual(f.requests.map(item => item.args[1].items[0].track.id), [1, 3]);
+    assert(f.requests[1].args[1].snapshotId > f.requests[0].args[1].snapshotId);
+});
+
 test('выход подтверждается только после завершения сохранения и с ключом окна', async () => {
     const f = fixture();
     let finish;
@@ -119,6 +154,52 @@ test('выход подтверждается только после завер
     finish();
     assert.equal(await pending, true);
     assert.deepEqual(f.requests, [{ nonce: 'test', done: true, flush: 1 }]);
+});
+
+test('предварительный выход подтверждает владельца и не мешает F5 дождаться сохранения', async () => {
+    const f = fixture();
+    const saves = [];
+    let reloads = 0;
+    f.ctx.scPublishState(11);
+    f.ctx.__scSaveSession = () => new Promise(resolve => saves.push(resolve));
+    f.ctx.location.reload = () => reloads++;
+    const control = (command, data) => f.ctx.__scDesktop.control(command, data, 'test');
+    assert(!control('preShutdown', 0));
+    assert(!control('preShutdown', 12));
+    assert(control('preShutdown', 11));
+    assert(!control('preShutdown', 11));
+    assert(control('reload', null));
+    await turn();
+    assert.equal(saves.length, 1);
+    assert.equal(reloads, 0);
+    assert(!control('preShutdown', 11));
+    saves[0](true);
+    await turn();
+    assert.equal(saves.length, 2);
+    assert.equal(reloads, 0);
+    saves[1](true);
+    await turn();
+    assert.equal(reloads, 1);
+    assert.equal(f.requests.some(message => message.done || message.desktop === 'reloadfailed'), false);
+});
+
+test('предварительный выход без подтверждения не мешает обычному flush и его ACK', async () => {
+    const f = fixture();
+    const saves = [];
+    f.ctx.scPublishState(11);
+    f.ctx.__scSaveSession = () => new Promise((resolve, reject) => saves.push({ resolve, reject }));
+    assert(f.ctx.__scDesktop.control('preShutdown', 11, 'test'));
+    const close = f.ctx.__scDesktop.flush('test', 20);
+    await turn();
+    assert.equal(saves.length, 1);
+    saves[0].reject(new Error('test failure'));
+    await turn();
+    assert.equal(saves.length, 2);
+    assert.equal(f.requests.some(message => message.done), false);
+    saves[1].resolve(true);
+    assert(await close);
+    assert.equal(f.requests.filter(message => message.done).length, 1);
+    assert.equal(f.requests.at(-1).flush, 20);
 });
 
 test('переполненная очередь повторяет тот же хвост и не подтверждает сбой', async () => {
@@ -272,6 +353,44 @@ test('история ждёт результата и не запрашивае�
     await turn();
     assert.equal(lookups, 1);
     assert.equal(f.requests.at(-1).value, null);
+});
+
+test('добавление из истории использует только обработчик очереди и отзывает старый путь', async () => {
+    const f = fixture();
+    f.ctx.scPublishState(11);
+    const control = payload => f.ctx.__scDesktop.control('historyQuery',
+        { session: 11, user: 11, play: true, argument: '/artist/song', ...payload }, 'test');
+    let queued = 0, played = 0, finish;
+    f.ctx.__scOpenTrack = async () => { played++; return 'played'; };
+    const unbind = f.ctx.scBindHistoryQueue(async (path, next, current) => {
+        assert.equal(path, '/artist/song');
+        assert.equal(next, true);
+        await new Promise(resolve => { finish = resolve; });
+        if (!current()) return 'superseded';
+        queued++;
+        return 'queued';
+    });
+    assert(!control({ id: 1, queueAction: 'first' }));
+    assert(!control({ id: 2, play: false, queueAction: 'next' }));
+    assert(control({ id: 3, queueAction: 'last', argument: '/artist/song?secret_token=hidden' }));
+    await turn();
+    assert.equal(f.requests.at(-1).value, 'unavailable');
+    assert(control({ id: 4, queueAction: 'next' }));
+    await turn();
+    f.handlers.popstate();
+    finish();
+    await turn();
+    assert.equal(f.requests.at(-1).value, 'superseded');
+    assert.equal(queued, 0);
+    assert.equal(played, 0);
+    unbind();
+    assert(control({ id: 5, queueAction: 'next' }));
+    await turn();
+    assert.equal(f.requests.at(-1).value, 'not-ready');
+    assert(control({ id: 6 }));
+    await turn();
+    assert.equal(f.requests.at(-1).value, 'played');
+    assert.equal(played, 1);
 });
 
 test('команда локального окна не открывает системный адрес вместо артиста', () => {

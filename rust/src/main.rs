@@ -4,6 +4,7 @@ mod assets;
 mod browser;
 mod chrome;
 mod clipboard;
+mod context_menu;
 mod desktop_host;
 #[cfg(not(feature = "qa"))]
 mod migration;
@@ -76,6 +77,8 @@ enum HostEvent {
         url: String,
     },
     Shortcut(Shortcut),
+    CancelPanelOpening,
+    PanelLoadFailed,
     HistoryChanged {
         back: bool,
         forward: bool,
@@ -171,7 +174,10 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
         dwm_trace,
     )?;
     let mut context = WebContext::new(Some(site_profile));
-    let webview = browser::create(
+    let browser::SiteView {
+        webview,
+        network: network_page,
+    } = browser::create(
         &window,
         &mut context,
         chrome::web_bounds(window.inner_size(), window.scale_factor()),
@@ -234,6 +240,8 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
             transport: &transport,
             platform: &mut config.platform,
             generation: current,
+            music_loaded: network_page.get().music_loaded(current),
+            proxy_recovery: !cfg!(feature = "qa") && network_page.get().can_repair_proxy(current),
         };
         let now = Instant::now();
         if let Some(deadline) = update_exit {
@@ -485,7 +493,12 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                             &serde_json::Value::Null,
                         );
                     } else if !cancelled {
-                        show_status(&window, desktop.english(), "Страница не загрузилась");
+                        let status = if access.proxy_recovery {
+                            "Страница не загрузилась. Настройки прокси: F1"
+                        } else {
+                            "Страница не загрузилась"
+                        };
+                        show_status(&window, desktop.english(), status);
                     }
                     #[cfg(feature = "qa")]
                     qa.navigate(success.then_some(id));
@@ -549,6 +562,14 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                 HostEvent::Shortcut(action) if closing.is_none() => {
                     perform_shortcut(&mut desktop, &access, action)
                 }
+                HostEvent::CancelPanelOpening if closing.is_none() => {
+                    desktop.cancel_opening(&webview);
+                }
+                HostEvent::PanelLoadFailed if closing.is_none() => {
+                    if desktop.panel_load_failed(&webview) {
+                        show_status(&window, desktop.english(), "Не удалось открыть панель");
+                    }
+                }
                 HostEvent::HistoryChanged { back, forward } => {
                     chrome.history(&window, back, forward)
                 }
@@ -601,6 +622,11 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                             }
                         }
                     }
+                    if !access.proxy_recovery && access.music_loaded {
+                        transport.backup_site_settings(&state.settings);
+                    }
+                    network_page.update(browser::NetworkPage::session_seen);
+                    access.proxy_recovery = false;
                     desktop.update_site(&access, &tray, url, sync, *state);
                 }
                 HostEvent::Cover {
@@ -643,6 +669,11 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                         Some(PanelExit::Network(change)) => {
                             profile_change = Some(change);
                             request_exit(&desktop, &access, &mut closing);
+                        }
+                        Some(PanelExit::ProxyRestart) => {
+                            exit = RunExit::Profile;
+                            *flow = ControlFlow::Exit;
+                            return;
                         }
                         Some(PanelExit::Update(request)) => {
                             if let Some(route) = webview.url().ok().filter(|route| browser::is_music_page(route))
@@ -988,6 +1019,7 @@ fn interrupts_startup_update(event: &Event<'_, HostEvent>) -> bool {
                     platform::SystemEvent::Taskbar(_)
                         | platform::SystemEvent::Activity { locked: true, .. }
                         | platform::SystemEvent::Suspend
+                        | platform::SystemEvent::PreShutdown
                 )
         ) | Event::WindowEvent {
             event: WindowEvent::CloseRequested
@@ -1093,6 +1125,9 @@ fn status_text(english: bool, status: &str) -> &str {
         }
         "Не удалось сохранить сессию" => "Could not save the session",
         "Страница не загрузилась" => "The page did not load",
+        "Страница не загрузилась. Настройки прокси: F1" => {
+            "Page unavailable. Proxy settings: F1"
+        }
         "Внешняя ссылка заблокирована" => "External link blocked",
         "Восстанавливаю страницу" => "Restoring the page",
         "Страница закрылась. Обнови её вручную" => {
@@ -1248,6 +1283,10 @@ mod closing_tests {
         assert_eq!(
             status_text(true, "Восстанавливаю страницу"),
             "Restoring the page"
+        );
+        assert_eq!(
+            status_text(true, "Страница не загрузилась. Настройки прокси: F1"),
+            "Page unavailable. Proxy settings: F1",
         );
         assert_eq!(status_text(true, "Incognito off"), "Incognito off");
     }

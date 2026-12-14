@@ -33,6 +33,8 @@ pub struct Access<'a> {
     pub transport: &'a Transport,
     pub platform: &'a mut Platform,
     pub generation: u64,
+    pub music_loaded: bool,
+    pub proxy_recovery: bool,
 }
 
 pub struct NetworkChange {
@@ -49,11 +51,55 @@ pub struct InstallRequest {
 
 pub enum PanelExit {
     Network(NetworkChange),
+    ProxyRestart,
     Update(InstallRequest),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelMode {
+    Music,
+    ProxyRecovery,
+}
+
+impl PanelMode {
+    fn for_open(kind: Kind, proxy_recovery: bool, music_host: bool) -> Option<Self> {
+        if proxy_recovery {
+            (kind == Kind::Settings).then_some(Self::ProxyRecovery)
+        } else {
+            music_host.then_some(Self::Music)
+        }
+    }
+
+    fn allowed(self, access: &Access<'_>) -> bool {
+        match self {
+            Self::Music => !access.proxy_recovery && browser::on_music_host(access.site),
+            Self::ProxyRecovery => access.proxy_recovery,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpenDecision {
+    Show,
+    Wait,
+    Unavailable,
+}
+
+fn open_decision(mode: PanelMode, kind: Kind, confirmed: bool, timed_out: bool) -> OpenDecision {
+    if mode == PanelMode::ProxyRecovery || confirmed {
+        OpenDecision::Show
+    } else if !timed_out {
+        OpenDecision::Wait
+    } else if kind == Kind::History {
+        OpenDecision::Unavailable
+    } else {
+        OpenDecision::Show
+    }
 }
 
 struct Opening {
     kind: Kind,
+    mode: PanelMode,
     generation: u64,
     session: u64,
     confirmed: Option<u64>,
@@ -63,6 +109,7 @@ struct Opening {
 
 struct Opened {
     kind: Kind,
+    mode: PanelMode,
     scope: Scope,
     user: u64,
 }
@@ -70,6 +117,44 @@ struct Opened {
 struct SiteSnapshot {
     generation: u64,
     state: SiteState,
+}
+
+struct BackupCheck {
+    scope: Scope,
+    user: u64,
+    id: u64,
+    sync: u64,
+}
+
+#[derive(Default)]
+struct BackupSettings {
+    expected: site_state::Settings,
+    check: Option<BackupCheck>,
+}
+
+impl BackupSettings {
+    fn confirm(
+        &mut self,
+        scope: Scope,
+        sync: Option<u64>,
+        state: &SiteState,
+        can_backup: bool,
+    ) -> Option<(u64, bool)> {
+        let current = self.check.as_ref()?;
+        if current.scope != scope || current.user != state.user || Some(current.sync) != sync {
+            return None;
+        }
+        let check = self.check.take()?;
+        let ready = can_backup
+            && self
+                .expected
+                .iter()
+                .all(|(key, value)| state.settings.get(key) == Some(value));
+        if ready {
+            self.expected.clear();
+        }
+        Some((check.id, ready))
+    }
 }
 
 #[derive(Default)]
@@ -194,6 +279,7 @@ pub struct Desktop {
     panel: Option<Panel>,
     pending: Option<Opening>,
     opened: Option<Opened>,
+    backup_settings: BackupSettings,
     state: Option<SiteSnapshot>,
     cover: Option<std::sync::Arc<[u8]>>,
     like: LikeBinding,
@@ -242,6 +328,7 @@ impl Desktop {
             panel: None,
             pending: None,
             opened: None,
+            backup_settings: BackupSettings::default(),
             state: None,
             cover: None,
             like: LikeBinding::default(),
@@ -307,7 +394,7 @@ impl Desktop {
         if self
             .opened
             .as_ref()
-            .is_some_and(|open| open.user != state.user)
+            .is_some_and(|open| open.mode != PanelMode::Music || open.user != state.user)
         {
             self.close(Some(access.site));
         }
@@ -350,6 +437,16 @@ impl Desktop {
         }
         if let (Some(_), Some(panel)) = (&self.opened, &self.panel) {
             panel.state(&state);
+        }
+        if let Some(scope) = self.opened.as_ref().map(|open| open.scope) {
+            if let Some((id, ready)) = self.backup_settings.confirm(
+                scope,
+                sync,
+                &state,
+                access.music_loaded && !cfg!(feature = "qa"),
+            ) {
+                self.reply(scope, &transport::panel_reply(id, Ok(Value::Bool(ready))));
+            }
         }
         self.last_url = Some(url);
         self.state = Some(SiteSnapshot {
@@ -394,9 +491,10 @@ impl Desktop {
         match shortcut {
             Shortcut::Panel(kind) => self.open(access, kind, true),
             Shortcut::ClosePanel => {
-                self.close(Some(access.site));
+                self.cancel_opening(access.site);
                 Ok(())
             }
+            Shortcut::Reload if access.proxy_recovery => Ok(access.site.reload()?),
             Shortcut::Incognito => {
                 let user = self
                     .current(access.generation)
@@ -414,11 +512,24 @@ impl Desktop {
         kind: Kind,
         toggle: bool,
     ) -> Result<(), Box<dyn Error>> {
-        if !browser::on_music_host(access.site) || access.generation == 0 {
+        let Some(mode) = PanelMode::for_open(
+            kind,
+            access.proxy_recovery,
+            browser::on_music_host(access.site),
+        ) else {
+            return Ok(());
+        };
+        if access.generation == 0 {
             return Ok(());
         }
-        if self.opened.as_ref().is_some_and(|open| open.kind == kind)
-            || self.pending.as_ref().is_some_and(|open| open.kind == kind)
+        if self
+            .opened
+            .as_ref()
+            .is_some_and(|open| open.kind == kind && open.mode == mode)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|open| open.kind == kind && open.mode == mode)
         {
             if toggle {
                 self.close(Some(access.site));
@@ -449,13 +560,26 @@ impl Desktop {
         self.serial += 1;
         self.pending = Some(Opening {
             kind,
+            mode,
             generation: access.generation,
             session: self.serial,
             confirmed: None,
             state_by: now + Duration::from_millis(if had_account { 1500 } else { 500 }),
             loaded_by: now + Duration::from_secs(5),
         });
-        browser::control(access.site, Control::Sync, &json!(self.serial))?;
+        let dispatch = match mode {
+            PanelMode::Music => browser::control(access.site, Control::Sync, &json!(self.serial)),
+            PanelMode::ProxyRecovery => Ok(()),
+        };
+        if let Err(error) = dispatch {
+            if kind == Kind::History {
+                self.close(Some(access.site));
+                return Err(error);
+            }
+            if let Some(pending) = &mut self.pending {
+                pending.state_by = now;
+            }
+        }
         self.advance(access)
     }
 
@@ -464,35 +588,52 @@ impl Desktop {
             return Ok(());
         };
         let now = Instant::now();
-        if pending.generation != access.generation || !browser::on_music_host(access.site) {
+        if pending.generation != access.generation || !pending.mode.allowed(access) {
             self.close(None);
             return Ok(());
         }
-        let Some(panel) = self.panel.as_ref().filter(|panel| panel.ready) else {
+        let Some(panel) = self.panel.as_ref().filter(|panel| panel.ready()) else {
             if now >= pending.loaded_by {
                 self.panel_trace.mark("ready-timeout");
-                self.close(None);
+                self.close(Some(access.site));
+                self.panel = None;
                 return Err("Панель не загрузилась".into());
             }
             return Ok(());
         };
-        let state = self
-            .current(access.generation)
-            .filter(|state| pending.confirmed == Some(state.user));
-        if state.is_none() && now < pending.state_by {
-            return Ok(());
+        let state = self.current(access.generation).filter(|state| {
+            pending.mode == PanelMode::Music && pending.confirmed == Some(state.user)
+        });
+        match open_decision(
+            pending.mode,
+            pending.kind,
+            state.is_some(),
+            now >= pending.state_by,
+        ) {
+            OpenDecision::Wait => return Ok(()),
+            OpenDecision::Unavailable => {
+                self.close(Some(access.site));
+                return Err("Сайт не подтвердил профиль для истории".into());
+            }
+            OpenDecision::Show => {}
         }
         let fallback = SiteState::default();
         let scope = Scope {
             generation: access.generation,
             session: pending.session,
         };
-        if let Err(error) = panel.open(scope, pending.kind, state.unwrap_or(&fallback)) {
+        if let Err(error) = panel.open(
+            scope,
+            pending.kind,
+            state.unwrap_or(&fallback),
+            pending.mode == PanelMode::ProxyRecovery,
+        ) {
             self.close(Some(access.site));
             return Err(error);
         }
         self.opened = Some(Opened {
             kind: pending.kind,
+            mode: pending.mode,
             scope,
             user: state.map_or(0, |state| state.user),
         });
@@ -502,7 +643,7 @@ impl Desktop {
 
     pub fn next_wake(&self) -> Option<Instant> {
         let pending = self.pending.as_ref()?;
-        if self.panel.as_ref().is_some_and(|panel| panel.ready) {
+        if self.panel.as_ref().is_some_and(Panel::ready) {
             Some(pending.state_by)
         } else {
             Some(pending.loaded_by)
@@ -511,12 +652,30 @@ impl Desktop {
 
     pub fn close(&mut self, focus: Option<&WebView>) {
         self.history_queries.clear();
+        // A pending verification belongs to the panel, selected values belong to the profile.
+        self.backup_settings.check = None;
         self.pending = None;
         if self.opened.take().is_some() {
             if let Some(panel) = &self.panel {
                 panel.close(focus);
             }
         }
+    }
+
+    pub fn cancel_opening(&mut self, site: &WebView) {
+        if self.pending.is_some() {
+            self.close(Some(site));
+        }
+    }
+
+    pub fn panel_load_failed(&mut self, site: &WebView) -> bool {
+        if self.panel.as_ref().is_none_or(|panel| !panel.load_failed()) {
+            return false;
+        }
+        let active = self.pending.is_some() || self.opened.is_some();
+        self.close(Some(site));
+        self.panel = None;
+        active
     }
 
     pub fn resize(&self, bounds: Rect) {
@@ -544,30 +703,33 @@ impl Desktop {
 
     pub fn handle(&mut self, access: &Access<'_>, message: Message) -> Result<(), Box<dyn Error>> {
         if matches!(message, Message::Ready) {
-            if let Some(panel) = &mut self.panel {
-                panel.ready = true;
-            }
             self.advance(access)?;
             return Ok(());
         }
-        let valid = self
-            .opened
-            .as_ref()
-            .map(|open| open.scope)
-            .is_some_and(|scope| {
-                scope.generation == access.generation && Some(scope.session) == message.session()
-            });
-        if !valid {
+        let valid = self.opened.as_ref().filter(|open| {
+            open.scope.generation == access.generation
+                && Some(open.scope.session) == message.session()
+        });
+        let Some(open) = valid else {
+            return Ok(());
+        };
+        if !open.mode.allowed(access) {
+            self.close(None);
             return Ok(());
         }
-        if !browser::on_music_host(access.site) {
-            self.close(None);
+        if open.mode == PanelMode::ProxyRecovery {
+            if matches!(message, Message::Close { .. }) {
+                self.close(Some(access.site));
+            }
             return Ok(());
         }
         match message {
             Message::Close { .. } => self.close(Some(access.site)),
             Message::Apply { key, value, .. } => {
                 if site_state::valid_setting(&key, &value) {
+                    self.backup_settings
+                        .expected
+                        .insert(key.clone(), value.clone());
                     browser::control(
                         access.site,
                         Control::Apply,
@@ -586,18 +748,47 @@ impl Desktop {
         access: &mut Access<'_>,
         request: panel::Request,
     ) -> Option<PanelExit> {
-        let scope = self
-            .opened
-            .as_ref()
-            .map(|open| open.scope)
-            .filter(|scope| {
-                scope.generation == access.generation && scope.session == request.session
-            })?;
-        if !browser::on_music_host(access.site) {
+        let open = self.opened.as_ref().filter(|open| {
+            open.scope.generation == access.generation && open.scope.session == request.session
+        })?;
+        if !open.mode.allowed(access) {
             self.close(None);
             return None;
         }
+        let scope = open.scope;
+        if !(1..=MAX_SAFE_INT).contains(&request.id)
+            || !request.args.get().starts_with('[')
+            || request.channel.len() > 128
+        {
+            return None;
+        }
+        if open.mode == PanelMode::ProxyRecovery {
+            return self.proxy_recovery_request(access, scope, request);
+        }
         self.request(access, scope, request.id, &request.channel, request.args)
+    }
+
+    fn proxy_recovery_request(
+        &self,
+        access: &mut Access<'_>,
+        scope: Scope,
+        request: panel::Request,
+    ) -> Option<PanelExit> {
+        let result = recovery_proxy_args(&request.channel, request.args.get()).and_then(|args| {
+            access
+                .platform
+                .request(&request.channel, &args)
+                .map_err(|error| error.code())
+        });
+        let restart = result.as_ref().is_ok_and(|reply| reply.restart);
+        self.reply(
+            scope,
+            &transport::panel_reply(
+                request.id,
+                result.map(|reply| recovery_proxy_view(reply.value)),
+            ),
+        );
+        restart.then_some(PanelExit::ProxyRestart)
     }
 
     pub fn history_result(&mut self, generation: u64, reply: crate::panel_commands::ResultMessage) {
@@ -620,10 +811,6 @@ impl Desktop {
         channel: &str,
         args: Box<RawValue>,
     ) -> Option<PanelExit> {
-        if !(1..=MAX_SAFE_INT).contains(&id) || !args.get().starts_with('[') || channel.len() > 128
-        {
-            return None;
-        }
         let user = self
             .opened
             .as_ref()
@@ -645,6 +832,33 @@ impl Desktop {
                 }
             }
             Err("invalid-history-request")
+        } else if channel == "panel:backup-settings-ready" {
+            if args.get() != "[]"
+                || !self
+                    .opened
+                    .as_ref()
+                    .is_some_and(|open| open.kind == Kind::Settings)
+            {
+                Err("invalid-arguments")
+            } else if self.backup_settings.expected.is_empty() {
+                Ok(Value::Bool(true))
+            } else if cfg!(feature = "qa") || !access.music_loaded {
+                Ok(Value::Bool(false))
+            } else {
+                self.serial += 1;
+                let sync = self.serial;
+                self.backup_settings.check = Some(BackupCheck {
+                    scope,
+                    user,
+                    id,
+                    sync,
+                });
+                if browser::control(access.site, Control::Sync, &json!(sync)).is_ok() {
+                    return None;
+                }
+                self.backup_settings.check = None;
+                Ok(Value::Bool(false))
+            }
         } else if channel == "panel:install-update" {
             if !cfg!(feature = "qa")
                 && args.get() == "[]"
@@ -799,6 +1013,14 @@ impl Desktop {
                 browser::perform(access.site, Shortcut::Open(playback))?;
             }
             SystemEvent::Wake => browser::control(access.site, Control::Resume, &Value::Null)?,
+            SystemEvent::PreShutdown => {
+                let owner = self
+                    .current(access.generation)
+                    .map_or(0, |state| state.user);
+                if access.music_loaded && owner != 0 {
+                    browser::control(access.site, Control::PreShutdown, &json!(owner))?;
+                }
+            }
             SystemEvent::Suspend => {}
             SystemEvent::TaskbarStage(_) => {}
             SystemEvent::Activity { idle_ms, locked } => {
@@ -942,6 +1164,37 @@ fn is_account_channel(channel: &str) -> bool {
         )
 }
 
+fn recovery_proxy_args(channel: &str, raw: &str) -> Result<Vec<Value>, &'static str> {
+    if !matches!(channel, "platform:get" | "platform:proxy") {
+        return Err("network-recovery-only");
+    }
+    if raw.len() > 16_384 {
+        return Err("invalid-arguments");
+    }
+    let args: Vec<Value> = serde_json::from_str(raw).map_err(|_| "invalid-arguments")?;
+    match (channel, args.as_slice()) {
+        ("platform:get", []) | ("platform:proxy", [Value::Object(_)]) => Ok(args),
+        _ => Err("invalid-arguments"),
+    }
+}
+
+fn recovery_proxy_view(value: Value) -> Value {
+    let mut result = serde_json::Map::new();
+    for key in [
+        "proxyEnabled",
+        "proxyHost",
+        "proxyPort",
+        "proxyUsername",
+        "hasProxyPassword",
+        "restartRequired",
+    ] {
+        if let Some(value) = value.get(key) {
+            result.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(result)
+}
+
 fn is_desktop_channel(channel: &str) -> bool {
     matches!(
         channel,
@@ -975,6 +1228,145 @@ fn run_action(site: &WebView, command: panel::Action, data: &Value) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_confirmation_requires_the_matching_site_sync_and_keeps_unconfirmed_edits() {
+        let scope = Scope {
+            generation: 4,
+            session: 11,
+        };
+        let mut settings = BackupSettings::default();
+        settings.expected.insert("quietEdges".into(), json!(false));
+        settings.check = Some(BackupCheck {
+            scope,
+            user: 7,
+            id: 21,
+            sync: 41,
+        });
+        let mut state = SiteState {
+            user: 7,
+            ..SiteState::default()
+        };
+        state.settings.insert("quietEdges".into(), json!(false));
+        assert_eq!(settings.confirm(scope, Some(40), &state, true), None);
+        assert_eq!(
+            settings.confirm(
+                Scope {
+                    session: 12,
+                    ..scope
+                },
+                Some(41),
+                &state,
+                true
+            ),
+            None
+        );
+        state.user = 8;
+        assert_eq!(settings.confirm(scope, Some(41), &state, true), None);
+        state.user = 7;
+        state.settings.insert("quietEdges".into(), json!(true));
+        assert_eq!(
+            settings.confirm(scope, Some(41), &state, true),
+            Some((21, false))
+        );
+        assert_eq!(settings.expected["quietEdges"], false);
+
+        let reopened = Scope {
+            session: 12,
+            ..scope
+        };
+        settings.check = Some(BackupCheck {
+            scope: reopened,
+            user: 7,
+            id: 22,
+            sync: 42,
+        });
+        state.settings.insert("quietEdges".into(), json!(false));
+        assert_eq!(
+            settings.confirm(reopened, Some(42), &state, true),
+            Some((22, true))
+        );
+        assert!(settings.expected.is_empty());
+    }
+
+    #[test]
+    fn settings_can_open_without_a_site_snapshot_but_history_requires_confirmation() {
+        use OpenDecision::*;
+
+        assert!(PanelMode::for_open(Kind::Settings, true, false) == Some(PanelMode::ProxyRecovery));
+        assert!(PanelMode::for_open(Kind::History, true, true).is_none());
+        assert!(PanelMode::for_open(Kind::Settings, false, false).is_none());
+        assert_eq!(
+            open_decision(PanelMode::ProxyRecovery, Kind::Settings, false, false),
+            Show
+        );
+        assert_eq!(
+            open_decision(PanelMode::Music, Kind::Settings, false, false),
+            Wait
+        );
+        assert_eq!(
+            open_decision(PanelMode::Music, Kind::Settings, false, true),
+            Show
+        );
+        assert_eq!(
+            open_decision(PanelMode::Music, Kind::History, false, true),
+            Unavailable
+        );
+        assert_eq!(
+            open_decision(PanelMode::Music, Kind::History, true, false),
+            Show
+        );
+    }
+
+    #[test]
+    fn recovery_can_only_read_and_change_proxy_settings_without_profile_data() {
+        assert_eq!(recovery_proxy_args("platform:get", "[]"), Ok(vec![]));
+        assert_eq!(
+            recovery_proxy_args("platform:proxy", "[{\"enabled\":false}]"),
+            Ok(vec![json!({"enabled": false})])
+        );
+        assert_eq!(
+            recovery_proxy_args("platform:proxy", "["),
+            Err("invalid-arguments")
+        );
+        assert_eq!(
+            recovery_proxy_args("platform:proxy", "[false]"),
+            Err("invalid-arguments")
+        );
+        assert_eq!(
+            recovery_proxy_args("platform:get", "[{}]"),
+            Err("invalid-arguments")
+        );
+        assert_eq!(
+            recovery_proxy_args("platform:switch", "[]"),
+            Err("network-recovery-only")
+        );
+        assert_eq!(
+            recovery_proxy_args("history:list", "[]"),
+            Err("network-recovery-only")
+        );
+        assert_eq!(
+            recovery_proxy_args("platform:proxy", &" ".repeat(16_385)),
+            Err("invalid-arguments")
+        );
+        assert_eq!(
+            recovery_proxy_view(json!({
+                "active": "private",
+                "profiles": ["private"],
+                "proxyPassword": "private",
+                "proxyHost": "proxy.example",
+                "proxyEnabled": true,
+                "hasProxyPassword": true,
+                "restartRequired": true
+            })),
+            json!({
+                "proxyHost": "proxy.example",
+                "proxyEnabled": true,
+                "hasProxyPassword": true,
+                "restartRequired": true
+            })
+        );
+    }
 
     #[test]
     fn queued_like_cannot_follow_a_track_or_account_change() {

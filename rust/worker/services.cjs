@@ -51,6 +51,7 @@ const desktop = new Map([
     ['desktop:playback', [2, 2]], ['desktop:idle', [2, 2]], ['desktop:incognito', [0, 0]],
     ['desktop:updates', [1, 2]],
     ['desktop:diagnostics', [0, 0]], ['desktop:backup', [0, 0]],
+    ['desktop:backup-site-settings', [1, 1]],
     ['desktop:backups', [0, 1]], ['desktop:restore', [3, 3]],
     ['desktop:export-file', [1, 1]], ['desktop:open-file', [1, 1]],
 ]);
@@ -287,6 +288,7 @@ function createServices({ directory, legacyDirectory, workerPath, qa = process.e
             case 'desktop:idle': return integrations.idleSample(...args);
             case 'desktop:incognito': return integrations.set('discordIncognito', !integrations.setting('discordIncognito'));
             case 'desktop:diagnostics': return maintenance.report(user);
+            case 'desktop:backup-site-settings': return maintenance.recordSiteSettings(args[0]);
             case 'desktop:backup': return maintenance.save();
             case 'desktop:export-file': return maintenance.exportFile(args[0]);
             case 'desktop:open-file': return maintenance.openFile(args[0]);
@@ -316,6 +318,10 @@ function createServices({ directory, legacyDirectory, workerPath, qa = process.e
             const [min, max] = desktopArity;
             if (!Array.isArray(args) || args.length < min || args.length > max) return fail('invalid-args');
             if (qa && (channel === 'desktop:export-file' || channel === 'desktop:open-file')) return fail('qa-blocked');
+            if (channel === 'desktop:backup-site-settings') {
+                if (qa) return fail('qa-blocked');
+                if (user !== 0) return fail('invalid-user');
+            }
             try {
                 const value = await desktopRequest(user, channel, args);
                 if (channel === 'desktop:set' && value === null) return fail('invalid-args');

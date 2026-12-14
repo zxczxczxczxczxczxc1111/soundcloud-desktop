@@ -8,6 +8,7 @@ const scEncode = new TextEncoder();
 const scBytes = scEncode.encode.bind(scEncode);
 let scSerial = crypto.getRandomValues(new Uint32Array(1))[0];
 const scSnapshots = new Map();
+const scSnapshotFences = new Map();
 const scAllowed = () => {
     const [, first, , key] = location.pathname.split('/');
     return location.origin === 'https://soundcloud.com' && !first.includes('%') &&
@@ -19,12 +20,26 @@ const scAllowed = () => {
 // совпадение подтверждённого профиля и активной сессии, worker проверяет сами записи.
 function scCheckpoint(user, channel, args) {
     if (!scSend || !scAllowed() || !Number.isSafeInteger(user) || user <= 0 ||
-        !['soundcloud:wave-journal:add', 'soundcloud:wave-signals:add'].includes(channel) ||
-        !Array.isArray(args) || args.length !== 2 || args[0] !== user || !Array.isArray(args[1])) return false;
+        !Array.isArray(args) || args.length !== 2 || args[0] !== user) return false;
+    const saving = channel === 'soundcloud:library:saveSession';
+    const snapshot = args[1];
+    if (saving) {
+        if (typeof scMatchesOwner !== 'function' || !scMatchesOwner(user) || snapshot?.version !== 1 ||
+            Object.hasOwn(snapshot, 'progress') || !Array.isArray(snapshot.items) ||
+            snapshot.items.length < 1 || snapshot.items.length > 5000 ||
+            !Number.isInteger(snapshot.index) || snapshot.index < 0 || snapshot.index >= snapshot.items.length) return false;
+    } else if (!['soundcloud:wave-journal:add', 'soundcloud:wave-signals:add'].includes(channel) ||
+        !Array.isArray(snapshot)) return false;
     try {
-        const body = scStringify({ __proto__: null, id: ++scSerial, user, channel, args, nonce: SC_NONCE });
+        const id = ++scSerial;
+        if (saving) args = [user, { ...snapshot, snapshotId: id }];
+        const body = scStringify({ __proto__: null, id, user, channel, args, nonce: SC_NONCE });
         if (scBytes(body).length > 12 * 1024 * 1024) return false;
         scSend(body);
+        if (saving) {
+            scSnapshotFences.set(user, id);
+            scSnapshots.delete(user);
+        }
         return true;
     } catch {
         return false;
@@ -39,6 +54,7 @@ async function scRequest(user, channel, args) {
     if (!scSend || !scAllowed() || !Number.isSafeInteger(user) || user <= 0 ||
         typeof channel !== 'string' || !channel.startsWith('soundcloud:') ||
         !Array.isArray(args) || await scUser() !== user || !scAllowed()) throw Error('Нет доступа к библиотеке');
+    if (saving && snapshotId < (scSnapshotFences.get(user) ?? 0)) return false;
     if (scPending.size >= 64) throw Error('storage-busy');
     if (saving) args = [user, { ...args[1], snapshotId }];
     const id = ++scSerial;
@@ -59,7 +75,7 @@ async function scRequest(user, channel, args) {
         }
     });
     if (!scAllowed() || await scUser() !== user || !scAllowed()) throw Error('Аккаунт изменился');
-    if (saving && !progress && value === true) scSnapshots.set(user, snapshotId);
+    if (saving && !progress && value === true && snapshotId >= (scSnapshotFences.get(user) ?? 0)) scSnapshots.set(user, snapshotId);
     return value;
 }
 
@@ -77,6 +93,7 @@ scHost?.addEventListener('message', event => {
 });
 
 window.addEventListener('pagehide', () => {
+    scHistoryRoute++;
     if (!window.navigation) scRememberPlayback();
     for (const { reject, timer } of scPending.values()) {
         clearTimeout(timer);
@@ -248,13 +265,32 @@ function scPlaybackUpdate(owner, channel, data) {
     scPublishState(owner);
 }
 
-async function scHistoryQuery({ user, session, id, play, argument }) {
+let scHistoryEnqueue;
+let scHistoryRoute = 0;
+const scHistoryRouteChanged = () => { scHistoryRoute++; };
+window.navigation?.addEventListener('currententrychange', scHistoryRouteChanged);
+
+function scBindHistoryQueue(enqueue) {
+    scHistoryEnqueue = enqueue;
+    return () => {
+        if (scHistoryEnqueue === enqueue) scHistoryEnqueue = undefined;
+    };
+}
+
+async function scHistoryQuery({ user, session, id, play, argument, queueAction }) {
     let value = play ? 'not-ready' : null;
-    const owner = () => scAllowed() && scOwner === user &&
+    const queueing = queueAction === 'next' || queueAction === 'last';
+    const route = scHistoryRoute, page = location.href;
+    const samePage = () => scAllowed() && scOwner === user &&
+        (!queueing || (scHistoryRoute === route && location.href === page));
+    const owner = () => samePage() &&
         (typeof scMatchesOwner !== 'function' || scMatchesOwner(user));
     try {
         if (user && await scUser(true) === user && owner()) {
-            if (play && scCleanPath(argument, true) && window.__scOpenTrack) {
+            if (queueing) {
+                if (!scCleanPath(argument, true)) value = 'unavailable';
+                else if (scHistoryEnqueue) value = await scHistoryEnqueue(argument, queueAction === 'next', owner);
+            } else if (play && scCleanPath(argument, true) && window.__scOpenTrack) {
                 value = await window.__scOpenTrack(argument, false, owner);
             } else if (!play && Array.isArray(argument) && argument.length <= 200 && window.__scResolveTracks) {
                 value = await window.__scResolveTracks(argument, owner);
@@ -262,6 +298,7 @@ async function scHistoryQuery({ user, session, id, play, argument }) {
             if (await scUser(true) !== user || !owner()) value = play ? 'superseded' : null;
         }
     } catch { value = play ? 'failed' : null; }
+    if (queueing && !samePage()) value = 'superseded';
     if (!scAllowed() || scOwner !== user) value = play ? 'superseded' : null;
     const encode = result => scStringify({ __proto__: null, desktop: 'historyResult', nonce: SC_NONCE,
         user, session, id, value: result ?? null });
@@ -289,7 +326,7 @@ async function scOpenLink(path, owner, sequence) {
     }
 }
 window.addEventListener('pointerdown', event => { if (event.isTrusted) scLinkSequence++; }, true);
-window.addEventListener('popstate', () => { scLinkSequence++; }, true);
+window.addEventListener('popstate', () => { scHistoryRouteChanged(); scLinkSequence++; }, true);
 let scLastLike = -Infinity;
 function scControl(command, data) {
     if (!scAllowed() || document.querySelector('.auth-modal:not([hidden]),input[type=password]:focus')) return false;
@@ -305,10 +342,18 @@ function scControl(command, data) {
             void scUser(true).then(user => scPublishState(user, true, data)).catch(() => scPublishState(0, true, data));
             return true;
         case 'reload':
-            if (!scReloading && !scSaving) void scReloadPage();
+            if (!scReloading) void scReloadPage();
             return true;
+        case 'preShutdown': {
+            const verified = () => scAllowed() && scCount(data) && data > 0 && scOwner === data &&
+                typeof scMatchesOwner === 'function' && scMatchesOwner(data);
+            if (scSaving || scReloading || !verified()) return false;
+            void scStartSave(async () => await scUser() === data && verified() && scFlush());
+            return true;
+        }
         case 'historyQuery':
             if (!scSend || !data || typeof data.play !== 'boolean' || !scCount(data.user) || !scCount(data.session) || !scCount(data.id)) return false;
+            if (data.queueAction !== undefined && (!data.play || !['next', 'last'].includes(data.queueAction))) return false;
             void scHistoryQuery(data).catch(() => console.warn('Не удалось передать ответ истории'));
             return true;
         case 'externalTrack':
@@ -349,19 +394,34 @@ let scDeferredSignals;
 let scSaving;
 let scReloading = false;
 let scExitSeq = 0;
+function scStartSave(save) {
+    scSaving = save().catch(() => false).finally(() => { scSaving = undefined; });
+    return scSaving;
+}
+
 async function scReloadPage() {
     const page = location.href;
     const account = scOwner;
     const exitSeq = scExitSeq;
-    let timer;
+    let timer, timedOut = false;
+    const samePage = () => location.href === page && scOwner === account && scAllowed() && scExitSeq === exitSeq;
     scReloading = true;
     try {
-        if (account && window.__scSaveSession) {
-            const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(false), 5000); });
-            scSaving = scFlush().finally(() => { scSaving = undefined; });
-            if (!await Promise.race([scSaving, timeout])) throw Error('save-failed');
+        if (scSaving || (account && window.__scSaveSession)) {
+            const timeout = new Promise(resolve => { timer = setTimeout(() => {
+                timedOut = true;
+                resolve(false);
+            }, 5000); });
+            const save = async () => {
+                while (scSaving && !timedOut) await scSaving;
+                return !timedOut && samePage() && (!account || !window.__scSaveSession || scStartSave(scFlush));
+            };
+            if (!await Promise.race([save(), timeout])) {
+                if (!samePage()) return;
+                throw Error('save-failed');
+            }
         }
-        if (location.href !== page || scOwner !== account || !scAllowed() || scExitSeq !== exitSeq) return;
+        if (!samePage()) return;
         scRememberPlayback();
         location.reload();
     } catch {
@@ -399,12 +459,11 @@ Object.defineProperty(window, '__scDesktop', {
         async flush(key, ticket) {
             if (!SC_NONCE || key !== SC_NONCE || !Number.isSafeInteger(ticket) || ticket < 1) return false;
             scExitSeq++;
-            if (scSaving) await scSaving;
-            scSaving = scFlush().then(saved => {
+            while (scSaving) await scSaving;
+            return scStartSave(() => scFlush().then(saved => {
                 if (saved) scSend?.(scStringify({ __proto__: null, nonce: SC_NONCE, done: true, flush: ticket }));
                 return saved;
-            }).finally(() => { scSaving = undefined; });
-            return scSaving;
+            }));
         }
     })
 });

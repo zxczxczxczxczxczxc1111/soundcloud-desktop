@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const { basename, dirname, join, relative, resolve } = require('node:path');
 const { protectLogs } = require('./quiet.cjs');
 const { activeAccount, importProfile, validName } = require('./activate.cjs');
+const { createBackupSettings } = require('./backup-settings.cjs');
 
 const copied = /^(?:signals-[1-9]\d*-\d{4}-\d{2}\.jsonl|(?:exclusions|taste-overrides|journal|mixes)-[1-9]\d*\.json|recommend-[1-9]\d*\.sqlite(?:-wal)?)$/;
 const musicFile = /^my-music-([1-9]\d{0,11})\.json$/;
@@ -67,6 +68,7 @@ function createBackup({ localAppData, storageDirectory, legacyDirectory, workerP
     const { WaveExclusions } = load('services/waveExclusions.js');
     const { WaveJournal } = load('services/waveJournal.js');
     const { isMyMusicSetting } = load('services/libraryMix.js');
+    const backupSettings = createBackupSettings(load, ordinary);
     const modulePath = workerPath ?? join(legacyDirectory, 'services/libraryWorker.js');
     const backupFailure = (result) => fail(BACKUP_REASONS.includes(result.reason) ? result.reason : 'io-error');
 
@@ -171,13 +173,13 @@ function createBackup({ localAppData, storageDirectory, legacyDirectory, workerP
             const working = childDirectory(stage, 'wave', true);
             if (!copyWaveFiles(source, working, names)) return fail('too-big');
             const file = join(stage, 'music.scbackup');
-            const settings = music.setting ? { myMusic: music.setting } : {};
+            const { values, incomplete } = backupSettings.collect(root, music.setting);
             const result = await withLibrary(working, (library) =>
-                library.request('backupSave', file, settings, { version: '0.16.2', build: 'volna' }, 0));
+                library.request('backupSave', file, values, { version: '0.16.2', build: 'volna' }, 0));
             if (!result.ok) return backupFailure(result);
             removeFrom(stage, working);
             return { ok: true, path: basename(file), size: result.size, accounts: result.accounts,
-                plays: result.plays, musicPreferences: music.status };
+                plays: result.plays, musicPreferences: music.status, ...(incomplete ? { settingsIncomplete: true } : {}) };
         });
     }
 
@@ -308,7 +310,7 @@ function createBackup({ localAppData, storageDirectory, legacyDirectory, workerP
         return { ok: true, source, hash: hash.toLowerCase() };
     }
 
-    async function restoreWave(stage, archive) {
+    async function restoreWave(stage, archive, standalone = false) {
         const wave = childDirectory(stage, 'wave', true);
         const result = await withLibrary(wave, async (library) => {
             const outcome = await library.request('backupRestore', archive.source, archive.hash);
@@ -331,10 +333,11 @@ function createBackup({ localAppData, storageDirectory, legacyDirectory, workerP
                     musicProfiles++;
                 }
             }
+            const platform = backupSettings.restore(stage, outcome.settings, standalone);
             await library.request('backupFinish', outcome.accounts.map((account) => account.id));
             const sum = (key) => outcome.accounts.reduce((total, account) => total + account[key], 0);
             return { ok: true, path: 'wave', accounts: outcome.accounts.length,
-                plays: sum('plays'), mixes: sum('mixes'), editions: sum('editions'), musicProfiles };
+                plays: sum('plays'), mixes: sum('mixes'), editions: sum('editions'), musicProfiles, platform };
         });
         if (result.ok) removeFrom(wave, join(wave, 'restore-guard'));
         return result;
@@ -343,7 +346,10 @@ function createBackup({ localAppData, storageDirectory, legacyDirectory, workerP
     async function restore(file, hash, confirmed) {
         const archive = restoreSource(file, hash, confirmed);
         if (!archive.ok) return archive;
-        return withStage(storage(true), 'Restored', 'restored', (stage) => restoreWave(stage, archive));
+        return withStage(storage(true), 'Restored', 'restored', async (stage) => {
+            const { platform, ...result } = await restoreWave(stage, archive, true);
+            return result;
+        });
     }
 
     async function importArchive(file, hash, confirmed, name) {
@@ -355,7 +361,10 @@ function createBackup({ localAppData, storageDirectory, legacyDirectory, workerP
         const inspected = inspect(archive.source);
         if (!inspected.ok) return inspected;
         if (inspected.hash !== archive.hash) return fail('changed');
-        return importProfile({ root: profileRoot(true), name: title, restore: (stage) => restoreWave(stage, archive) });
+        const { platform, ...result } = await importProfile({
+            root: profileRoot(true), name: title, restore: (stage) => restoreWave(stage, archive),
+        });
+        return result;
     }
 
     async function run(action, file, hash, confirmed, name) {
@@ -372,12 +381,15 @@ function createBackup({ localAppData, storageDirectory, legacyDirectory, workerP
             return fail(ioReason(error));
         }
     }
-    function currentMusic() {
-        const source = childDirectory(storage(false), 'wave', false);
-        return loadMusic(source, fs.readdirSync(source));
+    function currentSettings(liveSite) {
+        const root = storage(false);
+        const source = childDirectory(root, 'wave', false);
+        const music = loadMusic(source, fs.readdirSync(source));
+        return { music, ...backupSettings.collect(root, music.setting, liveSite) };
     }
 
-    return { run, currentMusic, selectedFile, copyVerified, exportCopy };
+    return { run, currentSettings, selectedFile, copyVerified, exportCopy,
+        cleanSite: backupSettings.cleanSite, persistSite: values => backupSettings.persistSite(storage(false), values) };
 }
 
 if (require.main === module) {

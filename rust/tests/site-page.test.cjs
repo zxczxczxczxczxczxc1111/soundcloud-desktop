@@ -114,24 +114,25 @@ function startFakeSite() {
     let items = [], current = -1, playing = false;
     class Item { constructor(_, value) { Object.assign(this, value); } }
     class Sound {
-        constructor(track) { this.id = track.id; this.attributes = track; }
+        constructor(track) { this.id = track.id; this.attributes = track; this.position = 6000; }
         isPlayable() { return true; }
         isSnippetized() { return false; }
         isBlocked() { return false; }
-        seek() {}
-        currentTime() { return 6000; }
+        seek(position) { this.position = position; }
+        currentTime() { return this.position; }
         getMediaDuration() { return 180000; }
     }
+    const playbackQueue = { model: Item, slice: (a, b) => items.slice(a, b), reset: value => { items = value; } };
     const player = {
         replaceQueue(value, index) { items = value; current = index; },
-        getQueue: () => ({ model: Item, slice: (a, b) => items.slice(a, b), reset: value => { items = value; } }),
+        getQueue: () => playbackQueue,
         getQueueState: () => ({ currentIndex: current }),
         getCurrentSound: () => items[current]?.sound ?? null,
         getCurrentQueueItem: () => items[current] ?? null,
         playCurrent: () => { playing = true; },
         pauseCurrent: () => { playing = false; },
         toggleState() {},
-        getState: () => true,
+        getState: name => name === 'globalPlayLock' ? window.fixture.locked === true : true,
         setCurrentItem: item => { current = items.indexOf(item); },
         isPlaying: () => playing,
     };
@@ -199,7 +200,8 @@ ${resume}
 ${escapeScript(source)}
 window.fixture.setLanguage = value => scChangeSetting('siteLanguage', value);
 window.fixture.matchesOwner = scMatchesOwner;
-window.fixture.queryHistory = (id, play, argument) => scControl('historyQuery', { user: 77, session: 11, id, play, argument });
+window.fixture.queryHistory = (id, play, argument, queueAction) =>
+    scControl('historyQuery', { user: 77, session: 11, id, play, argument, queueAction });
 })()</script><script>(${startFakeSite})()</script>`;
 }
 
@@ -221,6 +223,11 @@ function setup(t, config) {
         beforeParse(window) {
             window.TextEncoder = TextEncoder;
             window.HTMLCanvasElement.prototype.getContext = () => null;
+            window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+            window.HTMLDialogElement.prototype.close = function () {
+                this.open = false;
+                this.dispatchEvent(new window.Event('close'));
+            };
             window.HTMLElement.prototype.scrollIntoView = () => {};
             window.HTMLElement.prototype.getClientRects = function () { return this.hidden ? [] : [{}]; };
             Object.defineProperty(window.HTMLElement.prototype, 'offsetParent', { get() { return this.parentElement; } });
@@ -273,6 +280,22 @@ test('кэш момента сохраняет день недели и част
 });
 
 for (const lang of ['en', 'ru']) {
+    test('ПКМ плеера вызывает исходные 12 команд на языке страницы (' + lang + ')', async t => {
+        const window = setup(t, { lang, cache: true });
+        await until(() => window.document.querySelector('.scw-shelf'));
+        const host = window.document.createElement('div');
+        host.id = 'volna-player';
+        const root = host.attachShadow({ mode: 'open' });
+        root.innerHTML = '<button class="deck-open" data-action="expand" data-volna-track-path="/fixture/track-1">Track</button>';
+        window.document.body.append(host);
+        root.firstElementChild.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, composed: true, cancelable: true }));
+        const menu = window.document.querySelector('.scw-menu');
+        assert.equal(menu.querySelectorAll('[role="menuitem"]').length, 12);
+        assert.equal(menu.querySelector('[data-menu="queue-next"]').textContent, WAVE_TEXTS[lang].menuQueueNext);
+        assert.equal(menu.querySelector('[data-menu="queue-last"]').textContent, WAVE_TEXTS[lang].menuQueueLast);
+        assert.equal(menu.style.zIndex, '2147482002');
+    });
+
     test('собранная страница переводит обе подписи, кэш полки и раскрытие (' + lang + ')', async t => {
         const window = setup(t, { lang, cache: true });
         const select = selector => window.document.querySelector(selector);
@@ -335,6 +358,184 @@ test('переключатель режима доступен только дл
     assert.equal(mode.read(), null);
     assert.equal(mode.cycle('order'), false);
 });
+
+test('история добавляет в оба положения очереди без смены трека, позиции и режима', async t => {
+    const window = setup(t, { lang: 'en', cache: true, restored: true });
+    const { fixture, document } = window;
+    await until(() => fixture.mode?.read() === 'order');
+    assert.equal(fixture.mode.cycle('order'), true);
+    assert.equal(fixture.mode.read(), 'shuffle');
+    const { player } = fixture;
+    await until(() => player.getQueue().slice().length > 2);
+    const current = player.getCurrentQueueItem();
+    const sound = player.getCurrentSound();
+    const position = sound.currentTime();
+    const before = player.getQueue().slice();
+    const index = player.getQueueState().currentIndex;
+    const anchor = document.createElement('div');
+    anchor.id = 'volna-player';
+    document.body.append(anchor);
+    const resets = [];
+    const queue = player.getQueue(), reset = queue.reset;
+    queue.reset = value => {
+        resets.push(anchor.hasAttribute('data-volna-reordering'));
+        reset(value);
+    };
+    const forward = '/fixture/requested-next', last = '/fixture/requested-last';
+    fixture.endpoint = (name, query) => name === 'resolve' ? {
+        body: { ...fixture.tracks[0], id: query.url.endsWith(forward) ? 9201 : 9202, permalink_url: query.url },
+    } : undefined;
+    assert.equal(fixture.queryHistory(81, true, forward, 'next'), true);
+    assert.equal((await until(() => fixture.history.find(reply => reply.id === 81))).value, 'queued');
+    assert.equal(fixture.queryHistory(82, true, last, 'last'), true);
+    assert.equal((await until(() => fixture.history.find(reply => reply.id === 82))).value, 'queued');
+
+    const after = queue.slice();
+    const ids = before.map(row => row.sound.id);
+    ids.splice(index + 1, 0, 9201);
+    ids.push(9202);
+    assert.deepEqual(Array.from(after, row => row.sound.id), Array.from(ids));
+    assert.equal(player.getCurrentQueueItem(), current);
+    assert.equal(player.getCurrentSound(), sound);
+    assert.equal(sound.currentTime(), position);
+    assert.equal(player.isPlaying(), true);
+    assert.equal(fixture.mode.read(), 'shuffle');
+    assert.deepEqual(resets, [true, true]);
+    assert.equal(anchor.hasAttribute('data-volna-reordering'), false);
+});
+
+test('история отбрасывает закрытую цель, потерю очереди и смену аккаунта во время запроса', async t => {
+    const window = setup(t, { lang: 'en', cache: true, restored: true });
+    const { fixture } = window;
+    await until(() => fixture.mode?.read() === 'order');
+    const { player } = fixture;
+    const before = player.getQueue().slice();
+    const result = async id => (await until(() => fixture.history.find(reply => reply.id === id))).value;
+    const model = (path, fields = {}) => ({ ...fixture.tracks[0], id: 9203,
+        permalink_url: 'https://soundcloud.com' + path, ...fields });
+    let done;
+    fixture.endpoint = (name, query) => {
+        if (name !== 'resolve') return undefined;
+        if (query.url.endsWith('/private')) return { body: model('/fixture/private', { sharing: 'private' }) };
+        if (query.url.endsWith('/wrong-link')) return { body: model('/fixture/elsewhere') };
+        return new Promise(resolve => { done = resolve; });
+    };
+    fixture.queryHistory(91, true, '/fixture/private', 'next');
+    assert.equal(await result(91), 'unavailable');
+    fixture.queryHistory(92, true, '/fixture/wrong-link', 'next');
+    assert.equal(await result(92), 'unavailable');
+    fixture.queryHistory(93, true, '/fixture/moving', 'last');
+    await until(() => done);
+    player.setCurrentItem(before[1]);
+    done({ body: model('/fixture/moving') });
+    assert.equal(await result(93), 'superseded');
+    done = undefined;
+    fixture.queryHistory(94, true, '/fixture/old-owner', 'last');
+    await until(() => done);
+    fixture.setAccount(92, 'another-listener');
+    done({ body: model('/fixture/old-owner') });
+    assert.equal(await result(94), 'superseded');
+    assert.deepEqual(player.getQueue().slice(), before);
+});
+
+test('история подтверждает только реальную вставку и не запускает пустую очередь', async t => {
+    const window = setup(t, { lang: 'en', cache: true, restored: true });
+    const { fixture } = window;
+    await until(() => fixture.mode?.read() === 'order');
+    let resolves = 0;
+    fixture.endpoint = (name, query) => {
+        if (name !== 'resolve') return undefined;
+        resolves++;
+        return { body: { ...fixture.tracks[0], id: 9204, permalink_url: query.url } };
+    };
+    const { player } = fixture;
+    const before = player.getQueue().slice();
+    player.getQueue().reset = () => {};
+    fixture.queryHistory(95, true, '/fixture/reject-write', 'last');
+    assert.equal((await until(() => fixture.history.find(reply => reply.id === 95))).value, 'failed');
+    assert.deepEqual(player.getQueue().slice(), before);
+    player.pauseCurrent();
+    player.replaceQueue([], -1);
+    fixture.queryHistory(96, true, '/fixture/no-current', 'next');
+    assert.equal((await until(() => fixture.history.find(reply => reply.id === 96))).value, 'not-ready');
+    assert.equal(player.getQueue().slice().length, 0);
+    assert.equal(player.isPlaying(), false);
+    assert.equal(resolves, 1);
+});
+
+for (const lang of ['ru', 'en']) {
+    test(`ПКМ модальной очереди, кнопки и Esc сохраняют трек и перемешивание (${lang})`, async t => {
+        const window = setup(t, { lang, cache: true, restored: true });
+        const { fixture, document } = window;
+        await until(() => fixture.mode?.read() === 'order');
+        assert(fixture.mode.cycle('order'));
+        const { player } = fixture;
+        await until(() => player.getQueue().slice().length > 5);
+        const anchor = document.createElement('div');
+        anchor.id = 'volna-player';
+        document.body.append(anchor);
+        const queue = player.getQueue(), reset = queue.reset;
+        const clears = [];
+        queue.reset = value => { clears.push(anchor.hasAttribute('data-volna-reordering')); reset(value); };
+        const index = player.getQueueState().currentIndex;
+        const current = player.getCurrentQueueItem();
+        const sound = player.getCurrentSound();
+        const position = sound.currentTime();
+        const pause = player.setCurrentItem;
+        let changedTrack = 0;
+        player.setCurrentItem = (...args) => { changedTrack++; pause(...args); };
+        window.__scQueue();
+        const modal = document.getElementById('sc-desktop-queue');
+        const row = at => modal.querySelector(`.scq-list [data-index="${at}"]`);
+        const context = at => row(at).dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        const menu = () => modal.querySelector('[role="menu"]');
+        const buttons = () => [...menu().querySelectorAll('[role="menuitem"]')];
+        assert(modal.open);
+        assert(context(index));
+        assert.equal(menu(), null);
+        assert(!context(index + 3));
+        assert.deepEqual(buttons().map(button => button.textContent), lang === 'ru'
+            ? ['Слушать следующим', 'В конец очереди'] : ['Play next', 'Move to end of queue']);
+        document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        assert.equal(menu(), null);
+        assert(modal.open);
+        assert.equal(document.activeElement, row(index + 3).querySelector('.scq-name'));
+
+        const chosen = queue.slice()[index + 3];
+        document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', {
+            key: 'F10', shiftKey: true, bubbles: true, cancelable: true,
+        }));
+        buttons()[0].click();
+        assert.equal(queue.slice()[index + 1], chosen);
+        assert(!context(index + 1));
+        assert(buttons()[0].disabled);
+        buttons()[1].click();
+        assert.equal(queue.slice().at(-1), chosen);
+        assert.equal(queue.slice().filter(item => item === chosen).length, 1);
+
+        const moved = queue.slice()[index + 3];
+        row(index + 3).querySelector('[data-queue-action="up"]').click();
+        assert.equal(queue.slice()[index + 2], moved);
+        row(index + 2).querySelector('[data-queue-action="remove"]').click();
+        assert(!queue.slice().includes(moved));
+        assert.equal(player.getCurrentQueueItem(), current);
+        assert.equal(player.getCurrentSound(), sound);
+        assert.equal(sound.currentTime(), position);
+        assert.equal(player.isPlaying(), true);
+        assert.equal(fixture.mode.read(), 'shuffle');
+        assert.equal(changedTrack, 0);
+        assert.deepEqual(clears, [true, true, true, true]);
+        assert(!anchor.hasAttribute('data-volna-reordering'));
+
+        assert(!context(index + 3));
+        const stale = buttons()[0];
+        const before = queue.slice();
+        pause(before[index + 1]);
+        stale.click();
+        assert.deepEqual(queue.slice(), before);
+        assert.equal(clears.length, 4);
+    });
+}
 
 test('добор истории подтверждает только пачки с успешным ответом и ожидаемой формой', async t => {
     const window = setup(t, { lang: 'en', cache: true });

@@ -311,12 +311,63 @@ function listRow(): HTMLElement {
     return row;
 }
 function rightClick(node: Element): MouseEvent {
-    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 });
+    const event = new MouseEvent('contextmenu', { bubbles: true, composed: true, cancelable: true, clientX: 20, clientY: 20 });
     node.dispatchEvent(event);
     return event;
 }
 const menuActs = (): string[] => [...document.querySelectorAll<HTMLElement>('.scw-menu [data-menu]')].map((item) => item.dataset.menu ?? '');
 const choose = (act: string): void => document.querySelector<HTMLElement>('.scw-menu [data-menu="' + act + '"]')!.click();
+
+it('плеер открывает настоящее меню трека из Shadow DOM и передаёт перестановку строке', async () => {
+    fakeSite(relatedTracks, siteExtra);
+    fakeExclusions();
+    const native = listRow();
+    const host = document.createElement('div');
+    host.id = 'volna-player';
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<div class="queue-row"><button class="row-title" data-action="select" data-volna-track-path="/art/song">Song</button>' +
+        '<button data-action="move-earlier">Move</button></div><input type="range">';
+    document.body.append(host);
+    window.eval(waveScript());
+    await vi.advanceTimersByTimeAsync(100);
+    rightClick(native.querySelector('.soundTitle__title')!);
+    const nativeMenu = menuActs();
+    expect(nativeMenu).toHaveLength(12);
+    const title = root.querySelector('button')!;
+    expect(rightClick(title).defaultPrevented).toBe(true);
+    expect(menuActs()).toEqual(nativeMenu);
+    expect(document.querySelector<HTMLElement>('.scw-menu')?.style.zIndex).toBe('2147482002');
+    expect(document.querySelector<HTMLElement>('.scw-menu')?.style.boxSizing).toBe('border-box');
+    const received = vi.fn((event: Event) => event.preventDefault());
+    title.addEventListener('volna-player-queue-move', received);
+    choose('queue-next');
+    expect(received).toHaveBeenCalledOnce();
+    expect((received.mock.calls[0][0] as CustomEvent).detail.action).toBe('queue-next');
+    expect(root.activeElement).toBe(title);
+    expect(rightClick(root.querySelector('[data-action="move-earlier"]')!).defaultPrevented).toBe(false);
+    expect(rightClick(root.querySelector('input')!).defaultPrevented).toBe(false);
+    rightClick(title);
+    document.querySelector('.scw-menu')!.dispatchEvent(new Event('scroll'));
+    expect(menuActs()).toEqual(nativeMenu);
+    root.querySelector('.queue-row')!.dispatchEvent(new Event('scroll'));
+    expect(menuActs()).toEqual([]);
+    rightClick(title);
+    title.dataset.volnaTrackPath = '/art/changed';
+    await Promise.resolve();
+    expect(menuActs()).toEqual([]);
+    title.dataset.volnaTrackPath = '/art/song?token=fixture';
+    expect(rightClick(title).defaultPrevented).toBe(false);
+    title.dataset.volnaTrackPath = '/art/song';
+    rightClick(title);
+    choose('versions');
+    await vi.advanceTimersByTimeAsync(100);
+    const dialog = document.querySelector<HTMLElement>('.scw-dialog-back')!;
+    expect(dialog).not.toBeNull();
+    expect(window.getComputedStyle(dialog).zIndex).toBe('2147482001');
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(document.querySelector('.scw-dialog-back')).toBeNull();
+    expect(root.activeElement).toBe(title);
+});
 
 it('ПКМ по треку в списке: меню и волна от этого трека, крестик возвращает обычную', async () => {
     const site = fakeSite(relatedTracks, siteExtra);

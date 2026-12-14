@@ -29,6 +29,7 @@ export interface MenuCore {
     /** Трек разделов по номеру: подборки, радар, «Моя музыка» */
     sectionTrack(id: number): WaveTrack | undefined;
     currentCandidate(): WaveCandidate | null;
+    playerTrack(url: string): WaveTrack | undefined;
     fromTrack(track: WaveTrack): MenuTarget;
     /** Отметки: «Не нравится», скрытые артисты, «Не сейчас», «Больше такого» */
     excludedTracks: Map<number, Excluded>;
@@ -292,11 +293,15 @@ export function installMenu(core: MenuCore): MenuSection {
         if (hasArtist) items.push(artistExcluded(target) ? ['show-artist', T.menuShowArtist, 'undo'] : ['hide-artist', T.menuHideArtist, 'hide']);
         return items;
     }
-    function runMenu(act: string, target: MenuTarget): void {
+    function runMenu(act: string, target: MenuTarget, valid?: () => boolean): void {
         switch (act) {
             case 'queue-next':
             case 'queue-last':
-                void trackOf(target).then((track) => { if (track && !core.disposed()) addTrack(track, act === 'queue-next'); }).catch((error: unknown) => { console.warn('Очередь: трек не добавлен', error); showToast(T.toastFailed); });
+                void trackOf(target).then((track) => {
+                    if (core.disposed()) return;
+                    if (track && (!valid || valid())) addTrack(track, act === 'queue-next');
+                    else if (valid) showToast(T.toastFailed);
+                }).catch((error: unknown) => { console.warn('Очередь: трек не добавлен', error); showToast(T.toastFailed); });
                 return;
             case 'wave-track': void startSeed('track', target); return;
             case 'wave-artist': void startSeed('artist', target); return;
@@ -326,7 +331,15 @@ export function installMenu(core: MenuCore): MenuSection {
     let menu: HTMLElement | null = null;
     let menuFor: MenuTarget | null = null;
     let menuReturn: HTMLElement | null = null;
+    let playerCleanup: (() => void) | null = null;
+    type PlayerOrigin = { root: ShadowRoot; mark: HTMLElement; path: string; focus: HTMLElement | null; queueRow: boolean };
+    const playerAttribute = 'data-volna-track-path';
+    const liveOrigin = (origin: PlayerOrigin): boolean => origin.mark.isConnected &&
+        origin.mark.getRootNode() === origin.root && !origin.root.host.hasAttribute('hidden') &&
+        origin.mark.getAttribute(playerAttribute) === origin.path;
     function closeMenu(): void {
+        playerCleanup?.();
+        playerCleanup = null;
         menu?.remove();
         menu = null;
         menuFor = null;
@@ -338,7 +351,7 @@ export function installMenu(core: MenuCore): MenuSection {
         closeMenu();
         if (back?.isConnected) back.focus({ preventScroll: true });
     }
-    function openMenu(target: MenuTarget, x: number, y: number, byKeyboard: boolean): void {
+    function openMenu(target: MenuTarget, x: number, y: number, byKeyboard: boolean, origin?: PlayerOrigin): void {
         const from = document.activeElement;
         closeMenu();
         ensureStyle();
@@ -346,6 +359,11 @@ export function installMenu(core: MenuCore): MenuSection {
         root.setAttribute('role', 'menu');
         root.tabIndex = -1;
         root.style.position = 'fixed';
+        root.style.boxSizing = 'border-box';
+        root.style.maxWidth = 'calc(100vw - 16px)';
+        root.style.maxHeight = 'calc(100vh - 16px)';
+        root.style.overflowY = 'auto';
+        if (origin) root.style.setProperty('z-index', '2147482002', 'important');
         const list = el('div', 'moreActions sc-list-nostyle sc-border-box sc-pt-1x sc-pb-1x');
         const group = el('div', 'moreActions__group');
         for (const [act, label, icon] of menuItems(target)) {
@@ -363,8 +381,17 @@ export function installMenu(core: MenuCore): MenuSection {
         root.addEventListener('click', (event) => {
             const item = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-menu]') : null;
             const chosen = menuFor;
+            if (origin && !liveOrigin(origin)) return closeMenu();
             closeMenuBack();
-            if (item?.dataset.menu && chosen) runMenu(item.dataset.menu, chosen);
+            const action = item?.dataset.menu;
+            if ((action === 'queue-next' || action === 'queue-last') && origin?.queueRow) {
+                const request: { action: string; add?: () => boolean } = { action };
+                const declined = origin.mark.dispatchEvent(new CustomEvent('volna-player-queue-move', {
+                    bubbles: true, cancelable: true, detail: request,
+                }));
+                if (declined) showToast(T.toastFailed);
+                else if (chosen && request.add) runMenu(action, chosen, request.add);
+            } else if (action && chosen) runMenu(action, chosen);
         });
         root.addEventListener('keydown', (event) => {
             const buttons = [...root.querySelectorAll<HTMLElement>('[data-menu]')];
@@ -377,6 +404,7 @@ export function installMenu(core: MenuCore): MenuSection {
                 buttons[next]?.focus();
             } else if (event.key === 'Escape' || event.key === 'Tab') {
                 event.preventDefault();
+                event.stopPropagation();
                 closeMenuBack();
             }
         });
@@ -384,13 +412,23 @@ export function installMenu(core: MenuCore): MenuSection {
         const left = Math.max(8, Math.min(x, window.innerWidth - root.offsetWidth - 8));
         const above = y + root.offsetHeight > window.innerHeight - 8;
         root.style.left = left + 'px';
-        root.style.top = Math.max(8, above ? y - root.offsetHeight : y) + 'px';
+        root.style.top = Math.max(8, Math.min(above ? y - root.offsetHeight : y, window.innerHeight - root.offsetHeight - 8)) + 'px';
         // Раскрывается из точки клика
         root.style.transformOrigin = Math.max(0, x - left) + 'px ' + (above ? 'bottom' : 'top');
         menu = root;
         menuFor = target;
         // Только для открытого с клавиатуры: после ПКМ возвращённый фокус сайт обводит рамкой
-        menuReturn = byKeyboard && from instanceof HTMLElement && from !== document.body ? from : null;
+        menuReturn = origin?.focus ?? (byKeyboard && from instanceof HTMLElement && from !== document.body ? from : null);
+        if (origin) {
+            const observer = new MutationObserver(() => { if (!liveOrigin(origin)) closeMenu(); });
+            observer.observe(origin.root, { subtree: true, childList: true, attributes: true, attributeFilter: [playerAttribute] });
+            observer.observe(origin.root.host, { attributes: true, attributeFilter: ['hidden'] });
+            origin.root.addEventListener('scroll', onScroll, true);
+            playerCleanup = () => {
+                observer.disconnect();
+                origin.root.removeEventListener('scroll', onScroll, true);
+            };
+        }
         // Фокус на пункте после ПКМ Chrome считает видимым, и сайт рисует ему синюю рамку
         if (byKeyboard) root.querySelector<HTMLElement>('[data-menu]')?.focus();
         else root.focus({ preventScroll: true });
@@ -398,11 +436,34 @@ export function installMenu(core: MenuCore): MenuSection {
     // Узел из iframe принадлежит другому окну, и instanceof Element для него ложен
     const asElement = (value: unknown): Element | null =>
         value && typeof value === 'object' && (value as Node).nodeType === 1 ? (value as Element) : null;
+    function playerContext(event: MouseEvent): { origin: PlayerOrigin; target: MenuTarget } | null {
+        const host = document.getElementById('volna-player');
+        const root = host?.shadowRoot;
+        if (!root || host?.hasAttribute('hidden')) return null;
+        const path = event.composedPath();
+        const boundary = path.indexOf(root);
+        if (boundary < 1) return null;
+        const nodes = path.slice(0, boundary).filter((node): node is HTMLElement => node instanceof HTMLElement);
+        if (nodes.some(node => node.matches('input, textarea, select, [contenteditable], [data-action]:not(.deck-open,.wave-art,.row-title)'))) return null;
+        const mark = nodes.find(node => node.hasAttribute(playerAttribute));
+        const value = mark?.getAttribute(playerAttribute) ?? '';
+        if (!mark || !/^\/[a-z\d_-]{1,100}\/[a-z\d_-]{1,255}$/.test(value)) return null;
+        const link = classifyLink(value, location.href);
+        if (link?.kind !== 'track') return null;
+        const artist = classifyLink(value.slice(0, value.lastIndexOf('/')), location.href);
+        const focusable = 'button:not(:disabled),[tabindex="0"]';
+        const focus = nodes.find(node => node.matches(focusable)) ??
+            mark.querySelector<HTMLElement>(focusable) ?? mark.closest('.track-copy')?.querySelector<HTMLElement>(focusable) ?? null;
+        return { origin: { root, mark, path: value, focus, queueRow: nodes.some(node => node.classList.contains('queue-row')) }, target: {
+            kind: 'track', url: link.url, artistUrl: artist?.kind === 'artist' ? artist.url : '', track: core.playerTrack(link.url),
+        } };
+    }
     function onContextMenu(event: MouseEvent, frame?: HTMLIFrameElement): void {
         closeMenu();
         if (!core.player() || !core.api() || core.disposed() || core.state() === 'unavailable') return;
-        const node = asElement(event.target);
-        const target = node ? (frame ? frameMenuTarget(node) : menuTarget(node)) : null;
+        const context = frame ? null : playerContext(event);
+        const node = context?.origin.mark ?? asElement(event.target);
+        const target = context?.target ?? (node ? (frame ? frameMenuTarget(node) : menuTarget(node)) : null);
         if (!node || !target) return;
         event.preventDefault();
         let { clientX: x, clientY: y } = event;
@@ -419,7 +480,7 @@ export function installMenu(core: MenuCore): MenuSection {
             x += box.left;
             y += box.top;
         }
-        openMenu(target, x, y, byKeyboard);
+        openMenu(target, x, y, byKeyboard, context?.origin);
         void ensureExclusions();
         // Ссылку распознаём заранее, пока выбирают пункт
         if (!target.track && target.url) void resolveUrl(target.url).catch((error: unknown) => console.debug('Волна: ссылка не распознана', error));

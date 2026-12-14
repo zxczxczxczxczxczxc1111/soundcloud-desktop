@@ -12,6 +12,7 @@ export interface PlaybackPageHost {
     restore(snapshot: PlaybackSnapshot, tracks: WaveTrack[]): boolean;
     resolve(ids: number[]): Promise<WaveTrack[]>;
     create(track: WaveTrack): SiteQueueItem | null;
+    withQueueUpdate<Result>(update: () => Result): Result;
     changed(): void;
 }
 export interface PlaybackPage {
@@ -19,6 +20,8 @@ export interface PlaybackPage {
     add(track: WaveTrack, next: boolean): void;
     /** Пакет одной пересборкой очереди; возвращает, сколько поставлено */
     addMany(tracks: WaveTrack[], next: boolean): number;
+    addFuture(track: WaveTrack, next: boolean, stillCurrent: () => boolean):
+        'queued' | 'not-ready' | 'unavailable' | 'failed' | 'superseded';
     toggle(): void;
     save(): Promise<void>;
     tick(): void;
@@ -41,7 +44,6 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
     let saving: Promise<void> | null = null;
     let revision = 0;
     let queueOffset = 0;
-    let lastQueue = '';
     let lastSave = 0;
     let lastState = '';
     // Состав очереди и состояние волны из последнего записанного полного снимка; пока они те же, пишется только место
@@ -49,7 +51,8 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
     let savedContentAt = 0;
     // Снимок не записан: сбой записи или сессия ещё не восстановлена
     let unsaved = false;
-    let dragged: SiteQueueItem | null = null;
+    let dragged: QueueRow | null = null;
+    let queueMenu: { node: HTMLDivElement; anchor: HTMLButtonElement } | null = null;
     const rowKeys = new WeakMap<SiteQueueItem, number>();
     let nextRowKey = 0;
     const style = document.createElement('style');
@@ -73,6 +76,7 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
       #sc-desktop-queue .scq-row:hover,#sc-desktop-queue .scq-row:focus-within{background:#ffffff08}
       #sc-desktop-queue .scq-number{width:28px;flex-shrink:0;color:#777;text-align:center;font-size:12px;font-variant-numeric:tabular-nums}
       #sc-desktop-queue .scq-name{flex:1;min-width:0;text-align:left;padding:4px 6px;overflow:hidden;line-height:1.3}
+      #sc-desktop-queue .scq-name[aria-disabled=true]{cursor:default}
       #sc-desktop-queue .scq-track,#sc-desktop-queue .scq-artist{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       #sc-desktop-queue .scq-track{font-weight:500}#sc-desktop-queue .scq-artist{font-size:12px;color:#999;margin-top:2px}
       #sc-desktop-queue .scq-current .scq-track,#sc-desktop-queue .scq-current .scq-number{color:#ff7133}
@@ -89,16 +93,37 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
       #sc-desktop-queue input::placeholder{color:#777}#sc-desktop-queue .scq-save{background:#303030;font-weight:500;padding:9px 14px}
       #sc-desktop-queue .scq-save:hover{background:#3a3a3a}#sc-desktop-queue .scq-mixes{color:#999;font-size:12px;max-height:120px;min-height:20px;flex:none;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
       #sc-desktop-queue .scq-mixes .scq-row{min-height:40px}#sc-desktop-queue .scq-mixes .scq-name{color:#ddd;font-size:14px}
+      #sc-desktop-queue .scq-menu{position:absolute;z-index:2;display:grid;min-width:min(170px,calc(100% - 12px));max-width:calc(100% - 12px);padding:4px;box-sizing:border-box;background:#242424;border:1px solid #444;border-radius:8px;box-shadow:0 6px 20px #0009}
+      #sc-desktop-queue .scq-menu button{padding:7px 10px;text-align:start}
+      #sc-desktop-queue .scq-menu button:focus-visible{outline:2px solid #ff7133;outline-offset:-2px}
+      #sc-desktop-queue .scq-menu button:disabled{opacity:.45}
       @media(hover:none){#sc-desktop-queue .scq-actions{opacity:1}}
       @media(prefers-reduced-motion:reduce){#sc-desktop-queue .scq-actions{transition:none}}
       html.scm-reduce #sc-desktop-queue,html.scm-reduce #sc-desktop-queue::backdrop,html.scm-reduce #sc-desktop-queue *{animation:none;transition:none}
       @media(prefers-reduced-motion:reduce){#sc-desktop-queue,#sc-desktop-queue::backdrop,#sc-desktop-queue *{animation:none;transition:none}}
     `;
     document.head.append(style);
-    const queue = (): { player: SitePlayer; items: SiteQueueItem[]; index: number } | null => {
+    const queue = () => {
         const player = host.player();
-        return player ? { player, items: player.getQueue().slice(), index: player.getQueueState().currentIndex } : null;
+        const live = player?.getQueue();
+        if (!player || !live) return null;
+        const items = live.slice();
+        return { player, live, items, sounds: items.map(item => item.sound), index: player.getQueueState().currentIndex };
     };
+    type CurrentQueue = NonNullable<ReturnType<typeof queue>>;
+    type QueueRow = { queue: CurrentQueue; index: number; node: HTMLDivElement };
+    type QueueFocus = { from: number; to: number };
+    let renderedQueue: CurrentQueue | null = null;
+
+    function sameQueue(expected: CurrentQueue, current: CurrentQueue | null): boolean {
+        return !!current && current.player === expected.player && current.live === expected.live &&
+            current.index === expected.index && current.items.length === expected.items.length &&
+            expected.items.every((item, index) => current.items[index] === item && current.sounds[index] === expected.sounds[index]);
+    }
+
+    function rendered(row: QueueRow): boolean {
+        return !!dialog?.open && row.node.isConnected && renderedQueue === row.queue;
+    }
     function message(value: string): void {
         const node = dialog?.querySelector('.scq-message');
         if (node) node.textContent = value;
@@ -120,31 +145,130 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
         const shape = document.createElementNS(svg.namespaceURI, 'path'); shape.setAttribute('d', path); svg.append(shape); node.append(svg);
         return node;
     }
-    function changed(): void { revision++; host.changed(); void persist(false).catch(fail); renderQueue(); }
-    function move(item: SiteQueueItem, delta: number): void {
-        const current = queue();
-        if (!current) return;
-        const at = current.items.indexOf(item);
-        const to = at + delta;
-        if (at <= current.index || to <= current.index || to >= current.items.length) return;
-        const playing = current.player.getCurrentQueueItem();
-        current.items.splice(at, 1); current.items.splice(to, 0, item);
-        current.player.getQueue().reset(current.items);
-        if (playing) current.player.setCurrentItem(playing, { pause: true });
-        changed();
+    function changed(focus?: QueueFocus): void {
+        revision++;
+        host.changed();
+        void persist(false).catch(fail);
+        renderQueue(focus);
     }
-    function remove(item: SiteQueueItem): void {
-        const current = queue();
-        if (!current || current.items.indexOf(item) <= current.index) return;
-        const playing = current.player.getCurrentQueueItem();
-        current.player.getQueue().reset(current.items.filter((value) => value !== item));
-        if (playing) current.player.setCurrentItem(playing, { pause: true });
-        changed();
+    function replaceFuture(current: CurrentQueue, items: SiteQueueItem[], focus?: QueueFocus): boolean {
+        const { player, live, index } = current;
+        const item = current.items[index], sound = current.sounds[index];
+        if (disposed || !sound || items[index] !== item || player.getCurrentQueueItem() !== item || player.getCurrentSound() !== sound ||
+            player.getState('globalPlayLock') || typeof live.reset !== 'function' ||
+            !sameQueue(current, queue())) return false;
+        const playing = player.isPlaying();
+        let applied = false;
+        try {
+            applied = host.withQueueUpdate(() => {
+                live.reset(items.slice());
+                const updated = live.slice();
+                return player.getQueue() === live && player.getQueueState().currentIndex === index &&
+                    player.getCurrentQueueItem() === item && player.getCurrentSound() === sound &&
+                    player.isPlaying() === playing && updated.length === items.length &&
+                    items.every((entry, offset) => updated[offset] === entry);
+            });
+        } catch (error) {
+            fail(error);
+        }
+        if (applied) changed(focus);
+        return applied;
     }
-    function renderQueue(): void {
+    function moveTo(row: QueueRow, to: number): void {
+        const { queue: current, index: at } = row;
+        if (!rendered(row) || at <= current.index || to <= current.index || at === to ||
+            at >= current.items.length || to >= current.items.length) return;
+        const items = current.items.slice();
+        const [item] = items.splice(at, 1);
+        items.splice(to, 0, item);
+        replaceFuture(current, items, { from: at, to });
+    }
+    function remove(row: QueueRow): void {
+        const { queue: current, index: at } = row;
+        if (!rendered(row) || at <= current.index) return;
+        const items = current.items.slice();
+        items.splice(at, 1);
+        replaceFuture(current, items);
+    }
+    function closeQueueMenu(restoreFocus = false): void {
+        const open = queueMenu;
+        if (!open) return;
+        queueMenu = null;
+        open.node.remove();
+        if (restoreFocus && open.anchor.isConnected) open.anchor.focus({ preventScroll: true });
+    }
+    function openQueueMenu(event: MouseEvent | KeyboardEvent, anchor: HTMLButtonElement, row: QueueRow): void {
+        const modal = dialog;
+        const { queue: current, index: at } = row;
+        const item = current.items[at];
+        const sound = item.sound;
+        if (!modal || !rendered(row) || !sameQueue(current, queue()) ||
+            current.index < 0 || current.player.getState('globalPlayLock') ||
+            at <= current.index || !sound || sound.isPlayable?.() === false ||
+            sound.isBlocked?.() || sound.isSnippetized?.()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeQueueMenu();
+
+        const menu = document.createElement('div');
+        menu.className = 'scq-menu';
+        menu.tabIndex = -1;
+        menu.setAttribute('role', 'menu');
+        menu.setAttribute('aria-label', text('Действия с очередью', 'Queue actions'));
+        const action = (label: string, next: boolean): HTMLButtonElement => {
+            const control = button(label, () => {
+                if (queueMenu?.node !== menu) return;
+                closeQueueMenu(true);
+                if (item.sound !== sound || sound.isPlayable?.() === false ||
+                    sound.isBlocked?.() || sound.isSnippetized?.()) return;
+                moveTo(row, next ? current.index + 1 : current.items.length - 1);
+            });
+            control.tabIndex = -1;
+            control.setAttribute('role', 'menuitem');
+            control.disabled = at === (next ? current.index + 1 : current.items.length - 1);
+            return control;
+        };
+        menu.append(action(text('Слушать следующим', 'Play next'), true),
+            action(text('В конец очереди', 'Move to end of queue'), false));
+        menu.addEventListener('keydown', key => {
+            if (key.key === 'Escape' || key.key === 'Tab') {
+                closeQueueMenu(true);
+                if (key.key === 'Escape') {
+                    key.preventDefault();
+                    key.stopPropagation();
+                }
+                return;
+            }
+            if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key.key)) return;
+            key.preventDefault();
+            key.stopPropagation();
+            const choices = [...menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+            if (!choices.length) return;
+            const active = choices.indexOf(document.activeElement as HTMLButtonElement);
+            const step = key.key === 'ArrowUp' ? -1 : 1;
+            const next = key.key === 'Home' ? choices[0] : key.key === 'End' ? choices[choices.length - 1] :
+                choices[active === -1 ? (step < 0 ? choices.length - 1 : 0) : (active + choices.length + step) % choices.length];
+            next?.focus();
+        });
+        modal.append(menu);
+        queueMenu = { node: menu, anchor };
+        const bounds = modal.getBoundingClientRect();
+        const anchorBounds = anchor.getBoundingClientRect();
+        const pointer = event instanceof MouseEvent && (event.clientX !== 0 || event.clientY !== 0);
+        const x = pointer ? event.clientX : anchorBounds.left;
+        const y = pointer ? event.clientY : anchorBounds.bottom;
+        const box = menu.getBoundingClientRect();
+        menu.style.left = (modal.scrollLeft + Math.max(6, Math.min(x - bounds.left, bounds.width - box.width - 6))) + 'px';
+        menu.style.top = (modal.scrollTop + Math.max(6, Math.min(y - bounds.top, bounds.height - box.height - 6))) + 'px';
+        (menu.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? menu).focus({ preventScroll: true });
+    }
+    function renderQueue(focus?: QueueFocus): void {
         const list = dialog?.querySelector('.scq-list');
         if (!list) return;
+        closeQueueMenu(true);
         const current = queue();
+        renderedQueue = current;
+        dragged = null;
         const focused = document.activeElement instanceof HTMLElement && list.contains(document.activeElement) ? document.activeElement : null;
         const focusRow = focused?.closest<HTMLElement>('[data-queue-key]');
         const focusKey = focusRow?.dataset.queueKey;
@@ -153,26 +277,49 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
         list.textContent = '';
         const count = dialog?.querySelector('.scq-count'); if (count) count.textContent = String(current?.items.length ?? 0);
         if (!current?.items.length) { list.textContent = text('Очередь пуста', 'Queue is empty'); return; }
+        const occurrences = new Map<SiteQueueItem, number>();
+        for (const item of current.items) occurrences.set(item, (occurrences.get(item) ?? 0) + 1);
         queueOffset = Math.min(queueOffset, Math.floor((current.items.length - 1) / 100) * 100);
         current.items.slice(queueOffset, queueOffset + 100).forEach((item, i) => {
             const index = queueOffset + i;
             const row = document.createElement('div'); row.className = 'scq-row' + (current.index === index ? ' scq-current' : ''); row.draggable = index > current.index;
+            const binding: QueueRow = { queue: current, index, node: row };
+            const duplicate = occurrences.get(item) !== 1;
             if (!rowKeys.has(item)) rowKeys.set(item, ++nextRowKey);
-            row.dataset.queueKey = String(rowKeys.get(item)); row.dataset.index = String(index);
-            row.addEventListener('dragstart', () => { dragged = item; });
-            row.addEventListener('dragover', (event) => { event.preventDefault(); if (dragged && index > current.index) row.classList.add('scq-drop-target'); });
+            row.dataset.queueKey = String(rowKeys.get(item)) + (duplicate ? '-' + index : '');
+            row.dataset.index = String(index);
+            row.addEventListener('dragstart', event => {
+                if (!rendered(binding) || index <= current.index || !sameQueue(current, queue())) {
+                    event.preventDefault();
+                    return;
+                }
+                dragged = binding;
+            });
+            row.addEventListener('dragover', event => {
+                event.preventDefault();
+                if (dragged?.queue === current && dragged !== binding && index > current.index) row.classList.add('scq-drop-target');
+            });
             row.addEventListener('dragleave', () => row.classList.remove('scq-drop-target'));
             row.addEventListener('drop', (event) => {
-                event.preventDefault(); const now = queue();
-                if (dragged && now) move(dragged, now.items.indexOf(item) - now.items.indexOf(dragged));
-                dragged = null; row.classList.remove('scq-drop-target');
+                event.preventDefault();
+                const source = dragged;
+                dragged = null;
+                row.classList.remove('scq-drop-target');
+                if (source?.queue === current && rendered(binding)) moveTo(source, index);
             });
-            row.addEventListener('dragend', () => { dragged = null; });
+            row.addEventListener('dragend', () => { if (dragged === binding) dragged = null; });
             const attrs = item.sound?.attributes;
             const number = document.createElement('span'); number.className = 'scq-number'; number.textContent = String(index + 1); number.setAttribute('aria-hidden', 'true');
             const title = attrs?.title || text('Трек', 'Track');
             const label = title + (attrs?.user?.username ? ' · ' + attrs.user.username : '');
-            const play = button('', () => { current.player.setCurrentItem(item, { userInitiated: true }); changed(); }, label);
+            const play = button('', () => {
+                // У setCurrentItem нет индекса вхождения. Одинаковую модель нельзя запустить по точной строке.
+                if (duplicate || !rendered(binding) || !sameQueue(current, queue()) ||
+                    current.player.getState('globalPlayLock')) return;
+                current.player.setCurrentItem(item, { userInitiated: true });
+                changed();
+            }, label);
+            if (duplicate) play.setAttribute('aria-disabled', 'true');
             play.className = 'scq-name'; if (index === current.index) play.setAttribute('aria-current', 'true');
             play.dataset.queueAction = 'play';
             const track = document.createElement('span'); track.className = 'scq-track'; track.textContent = title;
@@ -180,17 +327,25 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
             play.append(track, artist);
             row.append(number, play);
             if (index > current.index) {
+                row.addEventListener('contextmenu', event => openQueueMenu(event, play, binding));
+                play.addEventListener('keydown', event => {
+                    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                        openQueueMenu(event, play, binding);
+                    }
+                });
                 const actions = document.createElement('div'); actions.className = 'scq-actions';
-                const up = iconButton('m6 12 6-6 6 6M12 6v12', text('Выше', 'Move up'), () => move(item, -1)); up.disabled = index === current.index + 1;
-                const down = iconButton('m6 12 6 6 6-6M12 6v12', text('Ниже', 'Move down'), () => move(item, 1)); down.disabled = index === current.items.length - 1;
-                const drop = iconButton('m6 6 12 12M18 6 6 18', text('Удалить из очереди', 'Remove from queue'), () => remove(item));
+                const up = iconButton('m6 12 6-6 6 6M12 6v12', text('Выше', 'Move up'), () => moveTo(binding, index - 1)); up.disabled = index === current.index + 1;
+                const down = iconButton('m6 12 6 6 6-6M12 6v12', text('Ниже', 'Move down'), () => moveTo(binding, index + 1)); down.disabled = index === current.items.length - 1;
+                const drop = iconButton('m6 6 12 12M18 6 6 18', text('Удалить из очереди', 'Remove from queue'), () => remove(binding));
                 up.dataset.queueAction = 'up'; down.dataset.queueAction = 'down'; drop.dataset.queueAction = 'remove';
                 actions.append(up, down, drop); row.append(actions);
             }
             list.append(row);
         });
         if (focusKey) {
-            const row = list.querySelector('[data-queue-key="' + focusKey + '"]') ?? list.querySelector('[data-index="' + Math.min(focusIndex, current.items.length - 1) + '"]');
+            const moved = focus?.from === focusIndex ? list.querySelector('[data-index="' + focus.to + '"]') : null;
+            const row = moved ?? list.querySelector('[data-queue-key="' + focusKey + '"]') ??
+                list.querySelector('[data-index="' + Math.min(focusIndex, current.items.length - 1) + '"]');
             const action = row?.querySelector<HTMLButtonElement>('[data-queue-action="' + focusAction + '"]');
             (action && !action.disabled ? action : row?.querySelector<HTMLButtonElement>('.scq-name'))?.focus({ preventScroll: true });
         }
@@ -237,6 +392,19 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
         if (dialog?.open) { dialog.close(); return; }
         if (!dialog) {
             dialog = document.createElement('dialog'); dialog.id = 'sc-desktop-queue';
+            dialog.addEventListener('close', () => {
+                closeQueueMenu();
+                renderedQueue = null;
+                dragged = null;
+            });
+            dialog.addEventListener('cancel', event => {
+                if (!queueMenu) return;
+                event.preventDefault();
+                closeQueueMenu(true);
+            });
+            dialog.addEventListener('pointerdown', event => {
+                if (queueMenu && event.target instanceof Node && !queueMenu.node.contains(event.target)) closeQueueMenu();
+            });
             dialog.addEventListener('click', (event) => {
                 if (!dialog || event.target !== dialog) return;
                 const bounds = dialog.getBoundingClientRect();
@@ -249,6 +417,7 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
             header.append(title, count, close);
             const status = document.createElement('div'); status.className = 'scq-message'; status.setAttribute('role', 'status');
             const list = document.createElement('div'); list.className = 'scq-list';
+            list.addEventListener('scroll', () => closeQueueMenu());
             const tools = document.createElement('form'); tools.className = 'scq-tools';
             const name = document.createElement('input'); name.placeholder = text('Название очереди', 'Queue name'); name.setAttribute('aria-label', name.placeholder); name.maxLength = 100; name.required = true;
             const saveButton = button(text('Сохранить очередь', 'Save queue'), () => { tools.requestSubmit(); });
@@ -358,12 +527,27 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
         changed();
         return items.length;
     }
+    // История добавляет будущую запись, сохраняя текущую модель, звук и состояние Play.
+    function addFuture(track: WaveTrack, next: boolean, stillCurrent: () => boolean):
+        'queued' | 'not-ready' | 'unavailable' | 'failed' | 'superseded' {
+        if (disposed || !stillCurrent()) return 'superseded';
+        const current = queue();
+        if (!current || current.index < 0 || !current.items[current.index]?.sound ||
+            current.items.length >= 5000 || typeof current.live.reset !== 'function') return 'not-ready';
+        const entry = host.create(track);
+        if (!entry || entry.sound?.isSnippetized?.()) return 'unavailable';
+        if (disposed || !stillCurrent()) return 'superseded';
+        entry.explicit = true;
+        const items = current.items.slice();
+        items.splice(next ? current.index + 1 : items.length, 0, entry);
+        return replaceFuture(current, items) ? 'queued' : 'failed';
+    }
     function tick(): void {
         if (disposed) return;
         if (!restored && !restoring && Date.now() >= restoreRetryAt) void ready().catch((error: unknown) => console.warn('Сессия пока не восстановлена', error));
         const current = queue();
         const key = current ? current.index + ':' + current.items.map((item) => item.sound?.id).join(',') : '';
-        if (key !== lastQueue) { lastQueue = key; if (dialog?.open) renderQueue(); }
+        if (dialog?.open && (renderedQueue ? !sameQueue(renderedQueue, current) : !!current)) renderQueue();
         const playing = host.player()?.isPlaying() === true;
         const state = key + ':' + playing + ':' + host.state();
         // Сразу при смене очереди, паузы или волны; место в треке при игре раз в 30 с, на паузе оно не меняется.
@@ -372,6 +556,6 @@ export function installPlaybackPage(host: PlaybackPageHost): PlaybackPage {
             lastSave = Date.now(); lastState = state; void persist(false).catch(fail);
         }
     }
-    function dispose(): void { disposed = true; revision++; dialog?.remove(); style.remove(); }
-    return { ready, add, addMany, toggle, save, tick, dispose };
+    function dispose(): void { disposed = true; revision++; closeQueueMenu(); dialog?.remove(); style.remove(); }
+    return { ready, add, addMany, addFuture, toggle, save, tick, dispose };
 }

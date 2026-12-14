@@ -68,13 +68,16 @@ function scCreatePanelTransport(webview) {
         switch (message.type) {
             case 'open': {
                 if (!['settings', 'history'].includes(message.kind) || !user(message.session)) return;
+                const proxyRecovery = message.proxyRecovery === true;
+                if (proxyRecovery && (message.kind !== 'settings' || message.user !== 0)) return;
                 scPanelSession?.close(true);
                 close(false);
                 const settings = scCleanSettings(message.settings);
                 const account = user(message.user);
                 active = { session: message.session, user: account, settings,
                     profile: message.kind === 'history' && account ? profile(message.profile) : null,
-                    launchLanguage: settings.siteLanguage, track: message.track ?? null, qa: message.qa === true };
+                    launchLanguage: settings.siteLanguage, track: message.track ?? null, qa: message.qa === true,
+                    proxyRecovery, settingsRevision: 0 };
                 if (!scOpenPanel(message.kind)) close(true);
                 break;
             }
@@ -110,14 +113,37 @@ function scCreatePanelTransport(webview) {
     }
 
     function request(channel, args) {
-        const session = active?.session;
-        if (!session) return Promise.reject(new Error('Панель закрыта'));
+        if (!active) return Promise.reject(new Error('Панель закрыта'));
+        if (active.proxyRecovery && !['platform:get', 'platform:proxy'].includes(channel)) {
+            return Promise.reject(new Error('Доступны только настройки прокси'));
+        }
+        if (channel === 'desktop:backup' || channel === 'panel:export-file') {
+            return backup(active, channel, args);
+        }
+        return sendRequest(active.session, channel, args);
+    }
+
+    async function backup(scope, channel, args) {
+        const revision = scope.settingsRevision;
+        const check = scope.backupCheck ??= sendRequest(scope.session, 'panel:backup-settings-ready', []).catch(() => false);
+        const confirmed = await check;
+        if (scope.backupCheck === check) scope.backupCheck = undefined;
+        if (active !== scope) throw new Error('Панель закрыта');
+        const ready = confirmed === true && revision === scope.settingsRevision;
+        const result = await sendRequest(scope.session, channel, args);
+        return !ready && result?.ok === true && !result.cancelled
+            ? { ...result, settingsIncomplete: true } : result;
+    }
+
+    function sendRequest(session, channel, args) {
+        const timeoutMs = channel === 'panel:backup-settings-ready' ? 2000 :
+            channel === 'panel:open-file' || channel === 'panel:export-file' ? 600000 : 45000;
         return new Promise((resolve, reject) => {
             const id = ++sequence;
             const timeout = window.setTimeout(() => {
                 pending.delete(id);
                 reject(new Error('Панель не получила ответ'));
-            }, channel === 'panel:open-file' || channel === 'panel:export-file' ? 600000 : 45000);
+            }, timeoutMs);
             pending.set(id, { session, resolve, reject, timeout });
             if (!send({ type: 'request', id, channel, args }, session)) {
                 pending.delete(id);
@@ -140,19 +166,21 @@ function scCreatePanelTransport(webview) {
         playing: () => playing(active?.track),
         launchLanguage: () => active?.launchLanguage,
         allowed: () => !!active,
+        proxyRecovery: () => active?.proxyRecovery === true,
         qa: () => active?.qa === true,
         settings: () => active?.settings || scSettingsDefaults,
         subscribeUser(fn) { userListeners.add(fn); return () => userListeners.delete(fn); },
         subscribeTrack(fn) { trackListeners.add(fn); return () => trackListeners.delete(fn); },
         subscribeIncognito(fn) { incognitoListeners.add(fn); return () => incognitoListeners.delete(fn); },
         apply(key, value) {
-            if (!active || !send({ type: 'apply', key, value })) return false;
+            if (!active || active.proxyRecovery || !send({ type: 'apply', key, value })) return false;
+            active.settingsRevision++;
             active.settings = scCleanSettings({ ...active.settings, [key]: value });
             scPublishSettings(active.settings, key);
             return true;
         },
         action(command, data) {
-            return ['navigate', 'reload', 'refreshMarks'].includes(command) &&
+            return !active?.proxyRecovery && ['navigate', 'reload', 'refreshMarks'].includes(command) &&
                 send({ type: 'action', command, data });
         },
     };

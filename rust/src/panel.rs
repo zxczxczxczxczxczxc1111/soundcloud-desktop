@@ -132,7 +132,8 @@ pub enum Action {
 pub struct Panel {
     webview: WebView,
     _context: WebContext,
-    pub ready: bool,
+    ready: Rc<Cell<bool>>,
+    load_failed: Rc<Cell<bool>>,
     trace: Trace,
 }
 
@@ -195,7 +196,18 @@ impl Panel {
             .inspect_err(|_| trace.mark("create-failed"))?;
         trace.mark("created");
         let core = webview.webview();
+        if let Err(error) = crate::context_menu::install(&core) {
+            trace.mark("context-menu-unavailable");
+            eprintln!("Не удалось настроить контекстное меню панели: {error}");
+        }
         let first = Rc::new(Cell::new(true));
+        let accepted_navigation = Rc::new(Cell::new(None));
+        let loading_navigation = accepted_navigation.clone();
+        let load_failed = Rc::new(Cell::new(false));
+        let failed = load_failed.clone();
+        let ready = Rc::new(Cell::new(false));
+        let document_ready = ready.clone();
+        let load_events = proxy.clone();
         let events = proxy.clone();
         let navigation_data = own_data.clone();
         let nav_trace = trace.clone();
@@ -210,6 +222,9 @@ impl Panel {
                     let mut uri = Default::default();
                     args.Uri(&mut uri)?;
                     if own_document(&take_pwstr(uri), &navigation_data) && first.replace(false) {
+                        let mut id = 0;
+                        args.NavigationId(&mut id)?;
+                        accepted_navigation.set(Some(id));
                         nav_trace.mark("navigation-allowed");
                     } else {
                         nav_trace.mark("navigation-blocked");
@@ -222,6 +237,11 @@ impl Panel {
             core.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
+                        let mut id = 0;
+                        args.NavigationId(&mut id)?;
+                        if loading_navigation.get() != Some(id) {
+                            return Ok(());
+                        }
                         let mut success = Default::default();
                         args.IsSuccess(&mut success)?;
                         load_trace.mark(if success.as_bool() {
@@ -229,6 +249,10 @@ impl Panel {
                         } else {
                             "navigation-failed"
                         });
+                        if !success.as_bool() {
+                            failed.set(true);
+                            let _ = load_events.send_event(HostEvent::PanelLoadFailed);
+                        }
                     }
                     Ok(())
                 })),
@@ -260,6 +284,7 @@ impl Panel {
                             }
                             if let Some(message) = Message::parse(&raw) {
                                 if matches!(message, HostEvent::Panel(Message::Ready)) {
+                                    document_ready.set(true);
                                     message_trace.mark("ready-message");
                                 }
                                 let _ = events.send_event(message);
@@ -281,9 +306,18 @@ impl Panel {
         Ok(Self {
             webview,
             _context: context,
-            ready: false,
+            ready,
+            load_failed,
             trace,
         })
+    }
+
+    pub fn load_failed(&self) -> bool {
+        self.load_failed.get()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.ready.get() && !self.load_failed()
     }
 
     pub fn resize(&self, bounds: Rect) {
@@ -294,13 +328,15 @@ impl Panel {
         let _ = self.webview.focus();
     }
 
-    pub fn open(&self, scope: Scope, kind: Kind, status: &SiteState) -> Result<(), Box<dyn Error>> {
-        self.post(&serde_json::json!({
-            "type": "open", "session": scope.session, "kind": kind, "user": status.user,
-            "profile": if kind == Kind::History { status.profile.as_ref() } else { None },
-            "settings": status.settings, "track": status.track, "qa": cfg!(feature = "qa"),
-        }))
-        .inspect_err(|_| self.trace.mark("open-message-failed"))?;
+    pub fn open(
+        &self,
+        scope: Scope,
+        kind: Kind,
+        status: &SiteState,
+        proxy_recovery: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        self.post(&open_payload(scope, kind, status, proxy_recovery))
+            .inspect_err(|_| self.trace.mark("open-message-failed"))?;
         self.webview
             .set_visible(true)
             .inspect_err(|_| self.trace.mark("show-failed"))?;
@@ -363,9 +399,50 @@ fn own_document(uri: &str, data: &str) -> bool {
         && payload == data
 }
 
+fn open_payload(scope: Scope, kind: Kind, status: &SiteState, proxy_recovery: bool) -> Value {
+    let offline = SiteState::default();
+    let status = if proxy_recovery { &offline } else { status };
+    let mut payload = serde_json::json!({
+        "type": "open", "session": scope.session, "kind": kind, "user": status.user,
+        "profile": if kind == Kind::History { status.profile.as_ref() } else { None },
+        "settings": status.settings, "track": status.track, "qa": cfg!(feature = "qa"),
+    });
+    if proxy_recovery {
+        payload["proxyRecovery"] = Value::Bool(true);
+    }
+    payload
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_recovery_open_has_no_account_and_closes_with_the_same_session() {
+        let scope = Scope {
+            generation: 4,
+            session: 8,
+        };
+        let signed_in = SiteState {
+            user: 21,
+            ..SiteState::default()
+        };
+        let ordinary = open_payload(scope, Kind::Settings, &signed_in, false);
+        assert!(ordinary.get("proxyRecovery").is_none());
+        assert_eq!(ordinary["user"], 21);
+        let recovery = open_payload(scope, Kind::Settings, &signed_in, true);
+        assert_eq!(recovery["proxyRecovery"], true);
+        assert_eq!(recovery["session"], 8);
+        assert_eq!(recovery["kind"], "settings");
+        assert_eq!(recovery["user"], 0);
+        assert!(recovery["profile"].is_null());
+        assert!(recovery["track"].is_null());
+        assert!(matches!(
+            Message::parse(r#"{"type":"close","session":8}"#),
+            Some(HostEvent::Panel(message @ Message::Close { .. }))
+                if message.session() == Some(scope.session)
+        ));
+    }
 
     #[test]
     fn allows_only_the_single_embedded_document_source() {

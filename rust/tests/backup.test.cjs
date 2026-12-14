@@ -10,11 +10,14 @@ const { dirname, join, relative, resolve } = require('node:path');
 const { gzipSync, gunzipSync } = require('node:zlib');
 const test = require('node:test');
 const { createBackup } = require('../worker/backup.cjs');
-const { importProfile } = require('../worker/activate.cjs');
+const { createServices } = require('../worker/services.cjs');
+const { createMaintenance } = require('../worker/maintenance.cjs');
+const { activeAccount, importProfile } = require('../worker/activate.cjs');
 const { services } = require('../tools/package.cjs');
 
 const scratch = fs.realpathSync(tmpdir());
 const legacyDirectory = resolve(__dirname, '../../tsc');
+const backupModule = resolve(__dirname, '../worker/backup.cjs');
 const sourceFile = (...parts) => join(legacyDirectory, 'services', ...parts);
 const { LibraryService } = require(sourceFile('libraryService.js'));
 const { WaveJournal } = require(sourceFile('waveJournal.js'));
@@ -27,6 +30,13 @@ const privateSetting = 'fixture-proxy-account';
 const track = { id: 501, title: privateTitle, kind: 'track', duration: 200000,
     user_id: 713, user: { id: 713, username: 'Тестовый артист' } };
 const music = { mode: 'smart', pick: { [user]: ['likes', 'playlist:7'] } };
+const snapshotFolder = root => join(root, 'BackupSiteSettingsV1');
+const snapshotPath = root => join(snapshotFolder(root), 'site.json');
+
+function writeSnapshot(root, values) {
+    fs.mkdirSync(snapshotFolder(root));
+    fs.writeFileSync(snapshotPath(root), JSON.stringify(values));
+}
 
 function platformAccount(id, name, enabled = true) {
     return { id, name, enabled, settings: {
@@ -94,6 +104,7 @@ test('сохраняет музыкальные данные через копи
     const saved = await tool.run('save');
     assert.equal(saved.ok, true, JSON.stringify(saved));
     assert.equal(saved.musicPreferences, 'included');
+    assert.equal('settingsIncomplete' in saved, false);
     assert.deepEqual(digests(wave), before);
     assert.deepEqual(fs.readdirSync(join(root, dirname(saved.path))), ['music.scbackup']);
     const parsed = readBackup(join(root, saved.path));
@@ -117,6 +128,142 @@ test('сохраняет музыкальные данные через копи
     assert.notEqual(again.path, saved.path);
 });
 
+test('берёт свежие настройки активного профиля и исключает секреты и внешние действия', async (t) => {
+    const { tool, root, wave } = fixture(t);
+    await seed(wave);
+    const platform = { schema: 1, active: 'default', accounts: [platformAccount('default', 'Основной'),
+        platformAccount('account-01', 'Другой')] };
+    platform.accounts[0].settings.ad_blocker = false;
+    platform.accounts[0].settings.proxy = { enabled: true, host: 'proxy.example.test', port: '8042',
+        username: privateSetting, encrypted: Buffer.from('mock-ciphertext').toString('base64') };
+    fs.writeFileSync(join(dirname(root), 'PlatformV1.json'), JSON.stringify(platform));
+    fs.writeFileSync(join(root, 'SiteSettingsV1.json'), JSON.stringify({ siteLanguage: 'ru', quietEdges: true, crossfadeSeconds: 4 }));
+    writeSnapshot(root, { siteLanguage: 'en', radarDay: 5,
+        radarTime: '11:20', crossfadeSeconds: 100, currentAccountId: 'other', backupFolder: 'fixture-folder' });
+    fs.writeFileSync(join(root, 'desktop-settings.json'), JSON.stringify({ discordLine1: '{artist}', discordRichPresence: true,
+        discordIncognito: true, webhookEnabled: true, webhookUrl: 'https://hooks.example.test/fixture', webhookTriggerPercentage: 25 }));
+    fs.writeFileSync(join(root, 'release-check.json'), '{"enabled":true}');
+
+    const saved = await tool.run('save');
+    assert.equal(saved.ok, true, JSON.stringify(saved));
+    assert.equal(saved.settingsIncomplete, true);
+    const parsed = readBackup(join(root, saved.path));
+    assert.deepEqual(parsed.backup.settings, { adBlocker: false, minimizeToTray: false, navigationControlsEnabled: true,
+        discordLine1: '{artist}', discordIncognito: true, webhookTriggerPercentage: 25,
+        quietEdges: true, crossfadeSeconds: 4, siteLanguage: 'en', radarDay: 5, radarTime: '11:20', radarSaturdayApplied: true });
+
+    const archive = join(root, saved.path);
+    const { hash } = await tool.run('inspect', archive);
+    const restored = await tool.run('restore', archive, hash, true);
+    assert.equal(restored.ok, true, JSON.stringify(restored));
+    const restoredPath = join(root, dirname(restored.path), 'RestoredSiteSettingsV1.json');
+    assert.deepEqual(JSON.parse(fs.readFileSync(restoredPath, 'utf8')), {
+        quietEdges: true, crossfadeSeconds: 4, siteLanguage: 'en', radarDay: 5, radarTime: '11:20',
+    });
+
+    // The setup record for another profile cannot be exported with this profile's settings.
+    const stale = createBackup({ storageDirectory: root, legacyDirectory });
+    platform.active = 'account-01';
+    fs.writeFileSync(join(dirname(root), 'PlatformV1.json'), JSON.stringify(platform));
+    assert.equal('adBlocker' in stale.currentSettings().values, false);
+
+    const substituted = snapshotPath(root);
+    fs.unlinkSync(substituted);
+    const unrelated = join(dirname(root), 'unrelated.json');
+    fs.writeFileSync(unrelated, '{"radarDay":2,"siteLanguage":"en"}');
+    fs.linkSync(unrelated, substituted);
+    const safe = stale.currentSettings().values;
+    assert.equal(safe.siteLanguage, 'ru');
+    assert.equal('radarDay' in safe, false);
+
+    fs.writeFileSync(join(wave, 'my-music-' + user + '.json'), JSON.stringify(music));
+    fs.writeFileSync(join(wave, 'my-music-' + (user + 1) + '.json'), '{"mode":"shuffle","pick":{}}');
+    const mixed = await stale.run('save');
+    assert.equal(mixed.musicPreferences, 'mixed-modes');
+    const mixedSettings = readBackup(join(root, mixed.path)).backup.settings;
+    assert.equal(mixedSettings.siteLanguage, 'ru');
+    assert.equal('myMusic' in mixedSettings, false);
+});
+
+test('ручная копия и автокопия сразу берут снимок worker, а запись повторяется после отказа', async (t) => {
+    const { root, wave } = fixture(t);
+    await seed(wave);
+    const target = snapshotPath(root);
+    fs.mkdirSync(snapshotFolder(root));
+    const foreign = join(snapshotFolder(root), 'foreign.json');
+    fs.writeFileSync(foreign, '{"siteLanguage":"ru"}');
+    let maintenance;
+    const services = createServices({ directory: root, legacyDirectory, qa: false, maintenanceFactory(options) {
+        maintenance = createMaintenance(options);
+        return maintenance;
+    } });
+    const call = (id, channel, args, trusted = true, user = 0) => services.dispatch({ id, channel, args, trusted, user });
+    const snapshot = ['desktop:backup-site-settings', [{ siteLanguage: 'en', radarDay: 4, webhookUrl: 'fixture' }]];
+    try {
+        assert.deepEqual(await call(1, ...snapshot, false), { id: 1, ok: false, error: 'forbidden-channel' });
+        assert.deepEqual(await call(2, ...snapshot, true, user), { id: 2, ok: false, error: 'invalid-user' });
+        assert.equal((await call(3, 'desktop:set', ['backupAutoEnabled', true])).ok, true);
+        const [autoAccepted, auto] = await Promise.all([call(4, ...snapshot), maintenance.tick()]);
+        assert.deepEqual(autoAccepted, { id: 4, ok: true, value: true });
+        assert.equal(auto.ok, true);
+        assert.equal(auto.settingsIncomplete, true);
+        assert.equal(readBackup(join(root, auto.path)).backup.settings.radarDay, 4);
+        const updated = ['desktop:backup-site-settings', [{ radarDay: 3 }]];
+        const [accepted, reply] = await Promise.all([call(5, ...updated), call(6, 'desktop:backup', [])]);
+        assert.deepEqual(accepted, { id: 5, ok: true, value: true });
+        assert.equal(reply.ok, true);
+        assert.equal(reply.value.settingsIncomplete, true);
+        const archive = readBackup(join(root, reply.value.path));
+        assert.equal(archive.backup.settings.siteLanguage, 'en');
+        assert.equal(archive.backup.settings.radarDay, 3);
+        assert.equal('webhookUrl' in archive.backup.settings, false);
+        assert.equal(fs.existsSync(target), false);
+        assert.equal(fs.readFileSync(foreign, 'utf8'), '{"siteLanguage":"ru"}');
+        const occupied = join(root, 'unrelated-settings');
+        fs.renameSync(snapshotFolder(root), occupied);
+        // The retry must not need another SiteState or a new backup request.
+        const deadline = Date.now() + 3000;
+        while (!fs.existsSync(target) && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { siteLanguage: 'en', radarDay: 3 });
+        assert.equal(fs.statSync(target).nlink, 1);
+        assert.equal(fs.readFileSync(join(occupied, 'foreign.json'), 'utf8'), '{"siteLanguage":"ru"}');
+        const later = await call(7, 'desktop:backup', []);
+        assert.equal('settingsIncomplete' in later.value, false);
+    } finally { await services.close(); }
+});
+
+test('первая запись публикует только полный снимок и сохраняет занятое имя', async (t) => {
+    const { tool, root } = fixture(t);
+    const folder = snapshotFolder(root);
+    const foreign = join(folder, 'unrelated');
+    const rename = fs.renameSync;
+    let intercept = true;
+    t.mock.method(fs, 'renameSync', (source, destination) => {
+        if (destination === folder && intercept) {
+            intercept = false;
+            assert.equal(fs.existsSync(folder), false);
+            assert.deepEqual(JSON.parse(fs.readFileSync(join(source, 'site.json'), 'utf8')), { siteLanguage: 'en' });
+            fs.mkdirSync(folder);
+            fs.writeFileSync(foreign, 'Исходный файл');
+        }
+        return rename(source, destination);
+    });
+    await assert.rejects(tool.persistSite({ siteLanguage: 'en' }));
+    assert.equal(intercept, false);
+    assert.deepEqual(fs.readdirSync(folder), ['unrelated']);
+    const moved = join(root, 'unrelated-settings');
+    fs.renameSync(folder, moved);
+    await tool.persistSite({ siteLanguage: 'en' });
+    await tool.persistSite({ radarDay: 4 });
+    assert.deepEqual(JSON.parse(fs.readFileSync(snapshotPath(root), 'utf8')), { siteLanguage: 'en', radarDay: 4 });
+    assert.equal(fs.statSync(snapshotPath(root)).nlink, 1);
+    assert.equal(fs.readFileSync(join(moved, 'unrelated'), 'utf8'), 'Исходный файл');
+    assert.deepEqual(fs.readdirSync(folder), ['site.json']);
+    assert.equal(fs.readdirSync(root).some(name => name.startsWith('.backup-settings-')), false);
+});
+
 test('оригинальная копия 0.16.2 восстанавливается отдельно, чужие настройки не переносятся', async (t) => {
     const { tool, wave, root, localAppData } = fixture(t);
     const old = join(localAppData, 'old-format-fixture');
@@ -124,7 +271,8 @@ test('оригинальная копия 0.16.2 восстанавливает�
     await seed(old);
     const archive = join(localAppData, 'legacy.scbackup');
     const made = await libraryAt(old, (library) => library.request('backupSave', archive, {
-        myMusic: music, proxyUsername: privateSetting, proxyPassword: 'fixture-not-a-secret',
+        myMusic: music, proxyUsername: privateSetting, proxyPassword: 'fixture-not-a-secret', adBlocker: false,
+        siteLanguage: 'en', discordLine1: '{artist}', discordRichPresence: true, webhookEnabled: true, autoUpdateEnabled: true,
     }, { version: '0.16.2', build: 'electron' }, 0));
     assert.equal(made.ok, true);
     assert.equal(readBackup(archive).backup.settings.proxyUsername, privateSetting);
@@ -147,6 +295,13 @@ test('оригинальная копия 0.16.2 восстанавливает�
     assert.equal(restored.musicProfiles, 1);
     const staged = join(root, restored.path);
     assert.deepEqual(digests(wave), oldWave);
+    const restoredRoot = dirname(staged);
+    const json = (file) => JSON.parse(fs.readFileSync(join(restoredRoot, file), 'utf8'));
+    assert.deepEqual(json('RestoredPlatformSettingsV1.json'), { ad_blocker: false });
+    assert.deepEqual(json('RestoredSiteSettingsV1.json'), { siteLanguage: 'en' });
+    assert.deepEqual(json('desktop-settings.json'), { discordLine1: '{artist}' });
+    assert.equal(fs.existsSync(join(restoredRoot, 'release-check.json')), false);
+    assert.equal(fs.existsSync(join(root, 'desktop-settings.json')), false);
     assert.equal(fs.existsSync(join(staged, 'restore-guard')), false);
     assert.deepEqual(JSON.parse(fs.readFileSync(join(staged, 'my-music-' + user + '.json'), 'utf8')), music);
     assert.deepEqual(new WaveJournal(staged).load(user), [501, 502]);
@@ -240,9 +395,137 @@ test('офлайн Save и Restore используют активный про�
     assert.equal(fs.readdirSync(join(active, 'Restored')).length, 1);
 });
 
+test('офлайн Save, Restore и Import отклоняют реестр с жёсткой ссылкой', async (t) => {
+    const { tool, root, wave, localAppData } = fixture(t);
+    await seed(wave);
+    const profile = dirname(root);
+    const registry = join(profile, 'PlatformV1.json');
+    const saved = await tool.run('save');
+    const archive = join(root, saved.path);
+    const { hash } = await tool.run('inspect', archive);
+    const outside = join(localAppData, 'unrelated-platform.json');
+    const valid = JSON.stringify({ schema: 1, active: 'default', accounts: [platformAccount('default', 'Основной')] });
+    fs.writeFileSync(outside, valid);
+    fs.linkSync(outside, registry);
+    const refused = { ok: false, reason: 'platform-config' };
+
+    assert.equal(activeAccount(profile), null);
+    assert.deepEqual(await tool.run('save'), refused);
+    assert.deepEqual(await tool.run('restore', archive, hash, true), refused);
+    assert.deepEqual(await tool.run('import', archive, hash, true, 'Копия'), refused);
+    assert.equal(fs.readFileSync(outside, 'utf8'), valid);
+    assert.equal(fs.statSync(registry).nlink, 2);
+    assert.equal(fs.readdirSync(join(root, 'Backups')).length, 1);
+    assert.equal(fs.existsSync(join(root, 'Restored')), false);
+    assert.equal(fs.existsSync(join(profile, 'Accounts')), false);
+});
+
+for (const phase of ['missing', 'before-open', 'after-read']) {
+    test('выбор профиля отклоняет изменения реестра между проверкой и чтением: ' + phase, (t) => {
+        const { root } = fixture(t);
+        const profile = dirname(root);
+        const registry = join(profile, 'PlatformV1.json');
+        const moved = join(profile, 'moved-registry.json');
+        const valid = JSON.stringify({ schema: 1, active: 'account-07',
+            accounts: [platformAccount('default', 'Основной'), platformAccount('account-07', 'Выбранный')] });
+        fs.writeFileSync(registry, valid);
+        const open = fs.openSync;
+        const read = fs.readSync;
+        let fd;
+        function replace() {
+            fs.renameSync(registry, moved);
+            if (phase !== 'missing') fs.writeFileSync(registry, valid);
+        }
+        t.mock.method(fs, 'openSync', (path, ...args) => {
+            if (path !== registry) return open(path, ...args);
+            if (phase !== 'after-read') replace();
+            fd = open(path, ...args);
+            return fd;
+        });
+        t.mock.method(fs, 'readSync', (source, ...args) => {
+            const count = read(source, ...args);
+            if (source === fd && !fs.existsSync(moved)) replace();
+            return count;
+        });
+        assert.equal(activeAccount(profile), null);
+        assert.equal(fs.readFileSync(moved, 'utf8'), valid);
+    });
+}
+
+for (const phase of ['before-link', 'after-link']) {
+    test('первый обычный Import завершает регистрацию после остановки: ' + phase, async (t) => {
+        const { tool, root, wave, localAppData } = fixture(t);
+        await seed(wave);
+        const profile = dirname(root);
+        const registry = join(profile, 'PlatformV1.json');
+        const marker = join(profile, 'BackupImportPendingV1.json');
+        const saved = await tool.run('save');
+        const archive = join(root, saved.path);
+        const { hash } = await tool.run('inspect', archive);
+        const program = `
+const fs = require('node:fs');
+const path = require('node:path');
+const [file, localAppData, legacyDirectory, archive, hash, phase] = process.argv.slice(1);
+const link = fs.linkSync;
+function stop() {
+    fs.writeSync(1, 'stopped:' + phase);
+    process.kill(process.pid, 'SIGKILL');
+}
+fs.linkSync = (from, to) => {
+    const registry = path.basename(to) === 'PlatformV1.json';
+    if (registry && phase === 'before-link') stop();
+    const result = link(from, to);
+    if (registry) stop();
+    return result;
+};
+require(file).createBackup({ localAppData, legacyDirectory }).run('import', archive, hash, true, 'Первая копия')
+    .then(value => fs.writeSync(1, JSON.stringify(value)));
+`;
+        const child = spawnSync(process.execPath, ['-e', program, backupModule, localAppData, legacyDirectory, archive, hash, phase],
+            { windowsHide: true, encoding: 'utf8', timeout: 10000 });
+        assert.equal(child.error, undefined);
+        assert.equal(child.stdout, 'stopped:' + phase, child.stderr);
+        assert.notEqual(child.status, 0);
+        const record = JSON.parse(fs.readFileSync(marker, 'utf8'));
+        const temp = join(profile, record.configTemp);
+        const installed = join(profile, 'Accounts', record.id, 'StorageV1', 'wave');
+        assert.equal(fs.existsSync(registry), phase === 'after-link');
+        if (phase === 'after-link') {
+            assert.equal(fs.statSync(registry).nlink, 2);
+            const displaced = join(profile, 'unrelated-platform.tmp');
+            fs.renameSync(temp, displaced);
+            fs.copyFileSync(displaced, temp);
+            assert.deepEqual(await tool.run('save'), { ok: false, reason: 'platform-config' });
+            assert.equal(fs.statSync(registry).nlink, 2);
+            assert.equal(fs.existsSync(marker), true);
+            fs.unlinkSync(temp);
+            fs.renameSync(displaced, temp);
+            assert.equal((await tool.run('save')).ok, true);
+            assert.equal((await tool.run('restore', archive, hash, true)).ok, true);
+        } else {
+            const second = await tool.run('import', archive, hash, true, 'Вторая копия');
+            assert.equal(second.ok, true, JSON.stringify(second));
+            assert.notEqual(second.id, record.id);
+        }
+        assert.equal(fs.existsSync(marker), false);
+        assert.equal(fs.existsSync(temp), false);
+        assert.equal(fs.existsSync(join(profile, 'Accounts', record.stage)), false);
+        assert.equal(fs.statSync(registry).nlink, 1);
+        const config = JSON.parse(fs.readFileSync(registry, 'utf8'));
+        assert.equal(config.active, 'default');
+        assert.equal(config.accounts.filter(account => account.id === record.id).length, 1);
+        assert.deepEqual(new WaveJournal(installed).load(user), [501, 502]);
+    });
+}
+
 test('Import открывает архив в новом профиле и не меняет ни active, ни занятые папки', async (t) => {
     const { tool, root, wave } = fixture(t);
     await seed(wave);
+    const source = platformAccount('default', 'Основной');
+    source.settings.ad_blocker = false;
+    const registry = join(dirname(root), 'PlatformV1.json');
+    fs.writeFileSync(registry, JSON.stringify({ schema: 1, active: 'default', accounts: [source] }));
+    writeSnapshot(root, { siteLanguage: 'en' });
     const saved = await tool.run('save');
     const archive = join(root, saved.path);
     const { hash } = await tool.run('inspect', archive);
@@ -278,12 +561,14 @@ test('Import открывает архив в новом профиле и не 
     assert.equal(imported.ok, true, JSON.stringify(imported));
     assert.equal(imported.id, 'account-05');
     const importedAccount = platformAccount('account-05', 'Архив "2026"');
+    importedAccount.settings.ad_blocker = false;
     assert.deepEqual(JSON.parse(fs.readFileSync(config, 'utf8')), { ...existing, accounts: [...old, importedAccount] });
     assert.deepEqual(digests(wave), mainBefore);
     assert.equal(fs.readFileSync(join(orphan, 'untouched'), 'utf8'), 'Ранее созданный файл');
     assert.equal(fs.readFileSync(join(accounts, 'account-04'), 'utf8'), 'Занятое имя');
     assert.deepEqual(fs.readdirSync(join(accounts, imported.id)), ['StorageV1']);
     const importedWave = join(profile, imported.path);
+    assert.deepEqual(JSON.parse(fs.readFileSync(join(dirname(importedWave), 'RestoredSiteSettingsV1.json'), 'utf8')), { siteLanguage: 'en' });
     assert.deepEqual(new WaveJournal(importedWave).load(user), [501, 502]);
     await libraryAt(importedWave, async (library) => {
         assert.equal((await library.request('listMixes', user))[0].title, privateTitle);
@@ -374,7 +659,7 @@ test('комплектный PowerShell берёт mutex до чтения, ви
     const pack = join(localAppData, 'pack');
     const worker = join(pack, 'worker');
     fs.mkdirSync(worker, { recursive: true });
-    for (const name of ['backup.cjs', 'activate.cjs', 'library.cjs', 'quiet.cjs']) {
+    for (const name of ['backup.cjs', 'backup-settings.cjs', 'activate.cjs', 'library.cjs', 'quiet.cjs']) {
         fs.copyFileSync(resolve(__dirname, '../worker', name), join(worker, name));
     }
     services(legacyDirectory, join(worker, 'legacy'));

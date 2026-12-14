@@ -1,3 +1,4 @@
+mod backup_settings;
 pub mod files;
 #[cfg(not(feature = "qa"))]
 pub mod legacy;
@@ -356,10 +357,19 @@ impl Platform {
 
     pub fn site_defaults(&self) -> crate::site_state::Settings {
         let load = || {
-            if self.qa || !matches!(self.migration, Some("active" | "activated")) {
+            if self.qa {
                 return None;
             }
-            let file = self.paths().ok()?.storage.join("SiteSettingsV1.json");
+            let storage = self.paths().ok()?.storage;
+            if let Some(restored) =
+                backup_settings::restored(&storage).filter(|values| !values.is_empty())
+            {
+                return Some(restored);
+            }
+            if !matches!(self.migration, Some("active" | "activated")) {
+                return None;
+            }
+            let file = storage.join("SiteSettingsV1.json");
             let meta = fs::symlink_metadata(&file).ok()?;
             if !safe_file(&meta) || meta.len() > 8192 || file.canonicalize().ok()? != file {
                 return None;

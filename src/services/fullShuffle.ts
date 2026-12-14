@@ -201,6 +201,12 @@ export function installFullShuffle(enabled: boolean, texts: Record<'ru' | 'en', 
         }
     };
     const onReset = (): void => {
+        // Переставлена уже загруженная очередь, источники и сама позиция воспроизведения те же.
+        if (document.getElementById('volna-player')?.hasAttribute('data-volna-reordering')) {
+            run++;
+            hideStatus();
+            return;
+        }
         loaded = false;
         if (manager?.getState('shuffle')) onShuffle(true);
         else run++;

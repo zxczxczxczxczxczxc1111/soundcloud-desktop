@@ -23,6 +23,7 @@ pub fn initialization_script(defaults: &crate::site_state::Settings) -> String {
     let queue = include_str!("queue.js");
     let ui = include_str!("ui/ui.js");
     let bridge = include_str!("bridge.js");
+    let navigation = include_str!("site/soft-navigation.js");
     format!(
         "(() => {{ 'use strict'; if (window !== window.top || location.origin !== 'https://soundcloud.com') return;\n\
          const VOLNA_HTML = {html};\nconst VOLNA_CSS = {css};\nconst VOLNA_QA = {qa};\n\
@@ -31,6 +32,7 @@ pub fn initialization_script(defaults: &crate::site_state::Settings) -> String {
          if (Object.keys(defaults).length && localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(defaults));\n\
          return JSON.parse(localStorage.getItem(key))?.siteLanguage === 'en' ? 'en' : 'ru'; }} catch {{ return 'ru'; }} }})();\n\
          {queue}\n;\n{ui}\n;\n{bridge}\n;\n\
+         {navigation}\n;\n\
          (() => {{\n{desktop}\n}})();\n}})();"
     )
 }
@@ -61,7 +63,13 @@ mod tests {
         let queue = script.find(include_str!("queue.js")).unwrap();
         let ui = script.find(include_str!("ui/ui.js")).unwrap();
         let bridge = script.find(include_str!("bridge.js")).unwrap();
-        assert!(queue < ui && ui < bridge);
+        let navigation = script
+            .find(include_str!("site/soft-navigation.js"))
+            .unwrap();
+        let desktop = script
+            .find(include_str!(concat!(env!("OUT_DIR"), "/desktop.js")))
+            .unwrap();
+        assert!(queue < ui && ui < bridge && bridge < navigation && navigation < desktop);
         assert!(script.contains(&format!("const VOLNA_QA = {};", cfg!(feature = "qa"))));
     }
 }

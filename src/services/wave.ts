@@ -673,6 +673,14 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         textButton,
         trackRow,
     });
+    function withQueueUpdate<Result>(update: () => Result): Result {
+        const panel = document.getElementById('volna-player');
+        const marker = 'data-volna-reordering';
+        if (!panel || panel.hasAttribute(marker)) return update();
+        panel.setAttribute(marker, '');
+        try { return update(); }
+        finally { panel.removeAttribute(marker); }
+    }
     // Меню по правому клику и волна от трека, артиста, плейлиста: раздел в wave/menu.ts
     const menuSection = installMenu({
         texts: T,
@@ -686,6 +694,18 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         preview: () => preview,
         sectionTrack: (id) => shelfSection.track(id) ?? radarSection.track(id) ?? librarySection.poolTrack(id),
         currentCandidate,
+        playerTrack: (url) => {
+            const matches = (track: WaveTrack | undefined): track is WaveTrack =>
+                !!track && Number.isSafeInteger(track.id) && track.id > 0 &&
+                /^https:\/\/soundcloud\.com\/[a-z\d_-]+\/[a-z\d_-]+\/?$/i.test(track.permalink_url ?? '') &&
+                canonicalUrl(track.permalink_url) === url;
+            const current = currentCandidate()?.track;
+            if (matches(current)) return current;
+            const sound = player?.getCurrentSound()?.attributes;
+            if (matches(sound)) return sound;
+            const queued = player?.getQueue().slice().find((item) => matches(item.sound?.attributes))?.sound?.attributes;
+            return queued ?? [...known.values()].find((item) => matches(item.track))?.track ?? preview.find((item) => matches(item.track))?.track;
+        },
         fromTrack,
         excludedTracks,
         excludedArtists,
@@ -696,7 +716,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         familyHidden,
         setExcluded,
         setFamily,
-        addTrack: (track, next) => queueControls.add(track, next),
+        addTrack: (track, next) => withQueueUpdate(() => queueControls.add(track, next)),
         pickedIndex: shelfSection.pickedIndex,
         pick: shelfSection.pick,
         openVersions: versions.open,
@@ -843,7 +863,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
     }
     const queueControls = createPlayback({
         player: () => player, user: ensureUser, library: host.soundcloudAPI?.library, language: T.lang,
-        snapshot, restore: restoreSnapshot, create: createQueueItem,
+        snapshot, restore: restoreSnapshot, create: createQueueItem, withQueueUpdate,
         // Метки волны у треков тоже в снимке: без них полный снимок не перепишется, если волна пометила уже стоящий трек
         state: () => [active, mode, genre, fallbackBefore, player?.getState('fallbackEnabled'), seed?.kind, seed?.title, seed?.card, seed?.order, seed?.mode, seed?.library?.pick.join(','), seed?.library?.mode,
             queueView().items.map((item) => ours.has(item) ? 'w' : '-').join('')].join('|'),
@@ -3865,7 +3885,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         '.scw-toast .scw-undo:hover{text-decoration:none;opacity:.8}',
         '.scw-toast .scw-undo:focus-visible{outline:2px solid #fff;outline-offset:2px}',
         // «Версии этого трека»: окно поверх страницы, вне блока волны, поэтому переменные и сброс кнопок свои
-        '.scw-dialog-back{--scw-surface:#303030;--scw-muted:#999;--scw-faint:#757575;--scw-film:rgba(255,255,255,.06);--scw-film-strong:rgba(255,255,255,.1);--scw-tile:rgba(255,255,255,.06);position:fixed;inset:0;z-index:2147482000;display:grid;place-items:center;background:rgba(0,0,0,.6);font-size:14px;line-height:20px}',
+        '.scw-dialog-back{--scw-surface:#303030;--scw-muted:#999;--scw-faint:#757575;--scw-film:rgba(255,255,255,.06);--scw-film-strong:rgba(255,255,255,.1);--scw-tile:rgba(255,255,255,.06);position:fixed;inset:0;z-index:2147482001;display:grid;place-items:center;background:rgba(0,0,0,.6);font-size:14px;line-height:20px}',
         '.scw-dialog{width:min(640px,calc(100vw - 32px));max-height:min(640px,calc(100vh - 64px));display:flex;flex-direction:column;border-radius:8px;background:#1f1f1f;color:#fff;box-shadow:0 12px 40px rgba(0,0,0,.6)}',
         '.scw-dialog button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;padding:0}',
         '.scw-dialog :focus-visible{outline:2px solid currentColor;outline-offset:2px}',
@@ -5033,7 +5053,8 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         shelfSection.ensure(true);
     };
 
-    const onScroll = (): void => {
+    const onScroll = (event?: Event): void => {
+        if (event?.target instanceof Element && event.target.closest('.scw-menu')) return;
         hideTip();
         menuSection.closeMenu();
     };

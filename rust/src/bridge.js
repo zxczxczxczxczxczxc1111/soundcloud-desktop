@@ -28,7 +28,7 @@ function scBindLibraryMode(source) {
     const consent = '#onetrust-banner-sdk, #onetrust-pc-sdk';
     const ad = '.playControls__adBadge, .playControls__ad, .playControls__advertisement, .playbackTimeline__ad, .adPlayer, .advertisement';
     const adMode = '.m-ad, .m-ads, .m-advertisement, .playingAd, [data-ad-state="playing"]';
-    const overlays = '.playControls__queue, .dropdownMenu';
+    const overlays = '.playControls__queue, .dropdownMenu:not(.scw-menu)';
     const barAttribute = 'data-sc-rust-panel-bar';
     const themeAttribute = 'data-sc-rust-panel-theme';
     const themes = new Map();
@@ -436,16 +436,17 @@ function scBindLibraryMode(source) {
 
     function cards(context, current) {
         const source = context?.tracks;
-        const args = [source, current?.id, current?.title, current?.artist, current?.cover, current?.duration, current?.peaks];
+        const args = [source, current?.id, current?.path, current?.title, current?.artist, current?.cover, current?.duration, current?.peaks];
         if (cardMemo && args.every((value, i) => value === cardMemo.args[i])) return cardMemo.cards;
         if (source !== cardSource) {
             cardSource = source;
             baseIndexes = new Map();
             baseCards = source?.map((entry, index) => {
                 baseIndexes.set(entry.id, index);
-                const available = !!pathOf(entry);
+                const path = pathOf(entry);
+                const available = !!path;
                 return Object.freeze({
-                    id: entry.id, title: available ? string(entry.title) : (english ? 'Track unavailable' : 'Недоступный трек'),
+                    id: entry.id, path, title: available ? string(entry.title) : (english ? 'Track unavailable' : 'Недоступный трек'),
                     artist: available ? string(entry.artist) : '', cover: available ? queueCover(entry.cover) : '',
                     duration: available ? seconds(entry.duration) : 0, disabled: !available,
                 });
@@ -494,7 +495,7 @@ function scBindLibraryMode(source) {
             (allowDomWave ? document.querySelector('.waveform[data-waveform-url], .waveform [data-waveform-url]') : null);
         const wave = waveform(allowedWave(cached?.waveform) || allowedWave(waveformNode?.getAttribute('data-waveform-url')));
         const current = identity ? Object.freeze({
-            id, title, artist: text(root.querySelector('.playbackSoundBadge__lightLink')) || string(cached?.artist) || string(metadata?.artist),
+            id, path: identity, title, artist: text(root.querySelector('.playbackSoundBadge__lightLink')) || string(cached?.artist) || string(metadata?.artist),
             cover: currentCover(root, metadata) || queueCover(cached?.cover), duration, peaks: wave,
         }) : null;
         const activeLiked = !!identity && !!like?.matches('.sc-button-selected, [aria-pressed="true"]');
@@ -753,6 +754,11 @@ function scBindLibraryMode(source) {
             return true;
         }),
         cycleRepeat: () => dispatch('repeat', site => click(site.repeat)),
+        matchesQueue(id) {
+            if (!state.visible || !state.can.queue || !ordinaryPage() || document.hidden || !pathOf(queueById.get(id))) return false;
+            const site = player();
+            return !site.blocked && !!site.root && identity === publishedPath && route() === publishedRoute && queue.matches(id);
+        },
         move: (id, index) => Number.isSafeInteger(id) && Number.isSafeInteger(index) && !!pathOf(queueById.get(id)) &&
             dispatch('edit', () => {
                 const current = state.order.indexOf(state.id);

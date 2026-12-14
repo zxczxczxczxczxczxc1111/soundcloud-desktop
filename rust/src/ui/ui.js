@@ -39,6 +39,8 @@ function mountPlayer(deck, html, css) {
     "Редактировать следующие треки": "Reorder upcoming tracks",
     "Закончить перестановку": "Finish reordering",
     "Восстановить порядок": "Reset queue order",
+    "Слушать следующим": "Play next",
+    "В конец очереди": "Add to queue",
     "Порядок треков": "Track order",
     "Выбери трек": "Choose a track",
     "Нет следующих треков": "No upcoming tracks",
@@ -140,6 +142,7 @@ function mountPlayer(deck, html, css) {
   let pageLock = null;
   let measuredDeck = 0;
   let app = null;
+  let guestQueueMenu = null;
   const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measureDeck) : null;
   const flow = typeof ResizeObserver === "function" ? new ResizeObserver(updateReserve) : null;
   const placement = new MutationObserver(keepReserveLast);
@@ -170,6 +173,24 @@ function mountPlayer(deck, html, css) {
   function setAttribute(element, attribute, value) {
     const text = String(value);
     if (element.getAttribute(attribute) !== text) element.setAttribute(attribute, text);
+  }
+
+  function trackPath(track) {
+    const path = track?.path;
+    return track?.disabled !== true && typeof path === "string" && /^\/[a-z\d_-]{1,100}\/[a-z\d_-]{1,255}$/.test(path) ? path : "";
+  }
+
+  function markTrack(element, path, keyboard = false) {
+    if (!element) return;
+    if (path) setAttribute(element, "data-volna-track-path", path);
+    else element.removeAttribute("data-volna-track-path");
+    if (!keyboard) return;
+    if (path) setAttribute(element, "aria-haspopup", "menu");
+    else element.removeAttribute("aria-haspopup");
+    if (element.tagName !== "BUTTON") {
+      if (path) setAttribute(element, "tabindex", "0");
+      else element.removeAttribute("tabindex");
+    }
   }
 
   function svg(name) {
@@ -481,6 +502,7 @@ function mountPlayer(deck, html, css) {
   }
 
   function mount(next) {
+    closeGuestQueueMenu();
     cancelFrame();
     gesture = null;
     dragRow = null;
@@ -537,6 +559,13 @@ function mountPlayer(deck, html, css) {
     const title = track?.title || text("Выбери трек");
     const artist = track?.artist || "";
     const cover = coverUrl(track?.cover);
+    const publicPath = trackPath(track);
+    if (mode === 1) markTrack(controls.deckOpen, publicPath, true);
+    else {
+      markTrack(controls.title, publicPath, true);
+      markTrack(controls.artist, publicPath);
+      markTrack(slots.art, publicPath, true);
+    }
     setText(controls.title, title);
     setText(controls.artist, artist);
     setAttribute(controls.title, "title", title);
@@ -601,6 +630,7 @@ function mountPlayer(deck, html, css) {
 
   function showQueue() {
     const open = state.can.queue && queueOpen[mode];
+    if (!open) closeGuestQueueMenu();
     slots.queue.hidden = !open;
     if (mode === 3) view.firstElementChild.classList.toggle("queue-hidden", !open);
     controls.queue.disabled = !state.can.queue;
@@ -641,14 +671,14 @@ function mountPlayer(deck, html, css) {
       const index = start + offset;
       const disabled = track.disabled === true;
       const title = disabled && track.title === "Недоступный трек" ? text(track.title) : track.title;
-      return [{ id, title, artist: track.artist, cover: coverUrl(track.cover), duration: track.duration,
+      return [{ id, path: trackPath(track), title, artist: track.artist, cover: coverUrl(track.cover), duration: track.duration,
         sorting, disabled, earlier: sorting && !disabled && index > first && canMoveTo(index - 1),
         later: sorting && !disabled && index < state.order.length - 1 && canMoveTo(index + 1) }];
     });
     const old = controls.queueRows;
     const unchanged = old.length === rows.length && rows.every((row, i) => {
       const before = old[i];
-      return row.id === before.id && row.title === before.title && row.artist === before.artist &&
+      return row.id === before.id && row.path === before.path && row.title === before.title && row.artist === before.artist &&
         row.cover === before.cover && row.duration === before.duration && row.sorting === before.sorting &&
         row.disabled === before.disabled &&
         row.earlier === before.earlier && row.later === before.later;
@@ -656,15 +686,19 @@ function mountPlayer(deck, html, css) {
     controls.queueEmpty.hidden = rows.length > 0;
     setText(controls.queueEmpty, text(sorting ? "Нет следующих треков" : "Очередь пока пуста"));
     if (!unchanged) {
+      closeGuestQueueMenu();
       const list = controls.queueList;
       const focus = list.contains(root.activeElement) ? root.activeElement : null;
+      const focusedRow = focus?.closest(".queue-row")?.dataset.id;
       const offset = list.scrollLeft;
       controls.queueRows = rows;
       list.replaceChildren(...rows.map(queueRow));
       list.scrollLeft = offset;
       if (focus) {
-        const replacement = [...list.querySelectorAll("button[data-action]")].find(item =>
-          item.dataset.id === focus.dataset.id && item.dataset.action === focus.dataset.action && !item.disabled);
+        const replacement = focus.dataset.action
+          ? [...list.querySelectorAll("button[data-action]")].find(item =>
+            item.dataset.id === focus.dataset.id && item.dataset.action === focus.dataset.action && !item.disabled)
+          : [...list.children].find(item => item.dataset.id === focusedRow)?.querySelector('.row-title[tabindex="0"]');
         (replacement || (controls.edit.disabled ? controls.queue : controls.edit)).focus({ preventScroll: true });
       }
     }
@@ -690,10 +724,12 @@ function mountPlayer(deck, html, css) {
   function queueRow(record) {
     const row = node("li", "queue-row");
     row.dataset.id = record.id;
+    markTrack(row, record.path);
     row.draggable = record.sorting && !record.disabled;
     row.classList.toggle("unavailable", record.disabled);
     const title = node(record.sorting ? "div" : "button", "row-title");
     title.title = record.title;
+    markTrack(title, record.path, true);
     if (!record.sorting) {
       title.type = "button";
       title.dataset.action = "select";
@@ -811,6 +847,7 @@ function mountPlayer(deck, html, css) {
     const changed = !sameTrack(previousIdentity, identity(next));
     const playingChanged = next.playing !== previous.playing || next.starting !== previous.starting;
     const visibilityChanged = next.visible !== previous.visible;
+    if (guestQueueMenu && (changed || orderChanged || metadataChanged || visibilityChanged || next.can.edit !== previous.can.edit)) closeGuestQueueMenu();
     if (changed || playingChanged || visibilityChanged || next.time !== previous.time) sampleAt = performance.now();
     state = next;
     if (visibilityChanged) syncVisibility();
@@ -1011,6 +1048,122 @@ function mountPlayer(deck, html, css) {
     if (index !== undefined) move(id, index);
   });
 
+  function closeGuestQueueMenu(restore = false) {
+    const previous = guestQueueMenu;
+    guestQueueMenu = null;
+    previous?.menu.remove();
+    if (restore && previous?.focus?.isConnected) previous.focus.focus({ preventScroll: true });
+  }
+
+  // Сохраняем показанную позицию, независимо от совпадающих адресов треков.
+  let queueMenu;
+  on(scene, "contextmenu", event => {
+    const row = event.target.closest('.queue-row[data-volna-track-path]');
+    queueMenu = row ? { row, order: state.order, current: identity(state) } : null;
+  });
+  on(scene, "volna-player-queue-move", event => {
+    const row = event.target.closest('.queue-row[data-volna-track-path]');
+    const source = queueMenu;
+    queueMenu = null;
+    if (!row || row !== source?.row || !event.detail) return;
+    const id = Number(row.dataset.id);
+    const valid = () => {
+      const current = deck.getState();
+      return row.isConnected && current.visible && current.order === source.order && sameTrack(source.current, identity(current)) &&
+        tracks.get(id)?.path === row.dataset.volnaTrackPath && deck.matchesQueue(id);
+    };
+    if (!valid()) return;
+    const current = deck.getState();
+    const pivot = current.order.indexOf(current.id);
+    const from = current.order.indexOf(id);
+    if (pivot < 0 || from < 0) return;
+    const to = event.detail.action === "queue-next" ? pivot + 1 : event.detail.action === "queue-last" ? current.order.length - 1 : -1;
+    if (to < 0) return;
+    if (from <= pivot) {
+      event.detail.add = valid;
+      event.preventDefault();
+    } else if (from === to || current.can.edit && deck.move(id, to)) event.preventDefault();
+  });
+
+  // Слушатель документа у Волны получает событие первым. Без неё доступны только локальные перестановки.
+  on(window, "contextmenu", event => {
+    closeGuestQueueMenu();
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || host.hidden || document.hidden) return;
+    const path = event.composedPath();
+    const boundary = path.indexOf(root);
+    if (boundary < 1) return;
+    const elements = path.slice(0, boundary).filter(node => node instanceof Element);
+    if (elements.some(node => node.matches('input, textarea, select, [contenteditable], [data-action]:not(.row-title)'))) return;
+    const row = elements.find(node => node.matches('.queue-row[data-volna-track-path]'));
+    const current = deck.getState();
+    if (!row || row !== queueMenu?.row || !slots.queue.contains(row) || slots.queue.hidden || !current.visible ||
+        current.order !== queueMenu.order || !sameTrack(queueMenu.current, identity(current))) return;
+    const id = Number(row.dataset.id);
+    const pivot = current.order.indexOf(current.id);
+    const from = current.order.indexOf(id);
+    if (pivot < 0 || from <= pivot || !deck.matchesQueue(id)) return;
+    const actions = [
+      ["queue-next", "Слушать следующим", pivot + 1],
+      ["queue-last", "В конец очереди", current.order.length - 1],
+    ];
+    if (!current.can.edit && !actions.some(([, , position]) => from === position)) return;
+
+    event.preventDefault();
+    const menu = node("div", "queue-context");
+    menu.tabIndex = -1;
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", text("Очередь"));
+    const items = actions.map(([action, label, position]) => {
+      const item = node("button", "queue-context-item", text(label));
+      item.type = "button";
+      item.setAttribute("role", "menuitem");
+      item.disabled = !current.can.edit && from !== position;
+      item.addEventListener("click", () => {
+        closeGuestQueueMenu(true);
+        row.dispatchEvent(new CustomEvent("volna-player-queue-move", { bubbles: true, cancelable: true, detail: { action } }));
+      });
+      return item;
+    });
+    menu.append(...items);
+    scene.append(menu);
+    const focus = row.querySelector(".row-title");
+    guestQueueMenu = { menu, focus };
+    const keyboard = !event.clientX && !event.clientY;
+    const box = keyboard ? row.getBoundingClientRect() : null;
+    const x = box ? box.left : event.clientX;
+    const y = box ? box.bottom : event.clientY;
+    const above = y + menu.offsetHeight > window.innerHeight - 8;
+    menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + "px";
+    menu.style.top = Math.max(8, Math.min(above ? y - menu.offsetHeight : y, window.innerHeight - menu.offsetHeight - 8)) + "px";
+    (keyboard ? items.find(item => !item.disabled) : menu).focus({ preventScroll: true });
+    menu.addEventListener("keydown", key => {
+      const enabled = items.filter(item => !item.disabled);
+      if (key.key === "Escape" || key.key === "Tab") {
+        key.preventDefault();
+        key.stopPropagation();
+        closeGuestQueueMenu(true);
+      } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(key.key)) {
+        key.preventDefault();
+        key.stopPropagation();
+        const at = enabled.indexOf(root.activeElement);
+        const index = key.key === "Home" ? 0 : key.key === "End" ? enabled.length - 1 : at < 0
+          ? (key.key === "ArrowDown" ? 0 : enabled.length - 1)
+          : (at + (key.key === "ArrowDown" ? 1 : -1) + enabled.length) % enabled.length;
+        enabled[index]?.focus({ preventScroll: true });
+      }
+    });
+  });
+  on(window, "pointerdown", event => {
+    if (guestQueueMenu && !event.composedPath().includes(guestQueueMenu.menu)) closeGuestQueueMenu();
+  }, { capture: true });
+  on(root, "scroll", event => {
+    if (guestQueueMenu && !guestQueueMenu.menu.contains(event.target)) closeGuestQueueMenu();
+  }, { capture: true });
+  on(document, "scroll", () => closeGuestQueueMenu(), { capture: true });
+  on(document, "visibilitychange", () => { if (document.hidden) closeGuestQueueMenu(); });
+  on(window, "blur", () => closeGuestQueueMenu());
+  on(window, "resize", () => closeGuestQueueMenu());
+
   on(scene, "keydown", event => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
     const like = event.target.closest('button[data-action="like"]');
@@ -1044,6 +1197,7 @@ function mountPlayer(deck, html, css) {
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      closeGuestQueueMenu();
       releasePageScroll();
       cancelFrame();
       observer?.disconnect();

@@ -31,8 +31,8 @@ use windows_sys::{
                 IsWindowVisible, KillTimer, RegisterWindowMessageW, SetTimer,
                 PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_COMMAND, WM_DPICHANGED,
                 WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY,
-                WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_TIMER, WM_WTSSESSION_CHANGE,
-                WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+                WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_TIMER,
+                WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
             },
         },
     },
@@ -66,6 +66,7 @@ pub enum SystemEvent {
     Activity { idle_ms: u64, locked: bool },
     Suspend,
     Wake,
+    PreShutdown,
 }
 
 pub struct WindowIntegration(Option<Rc<State>>);
@@ -295,6 +296,11 @@ fn session_locked() -> Option<bool> {
     result
 }
 
+fn session_query(mode: WindowMode, message: u32) -> Option<SystemEvent> {
+    (mode == WindowMode::Normal && message == WM_QUERYENDSESSION)
+        .then_some(SystemEvent::PreShutdown)
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -307,6 +313,13 @@ unsafe extern "system" fn window_proc(
     Rc::increment_strong_count(raw);
     let state = Rc::from_raw(raw);
     let handled = catch_unwind(AssertUnwindSafe(|| match message {
+        WM_QUERYENDSESSION => {
+            if let Some(event) = session_query(state.mode, message) {
+                state.emit(event);
+            }
+            // Windows can end the process before the queued checkpoint runs.
+            None
+        }
         WM_NCDESTROY => {
             state.finish();
             None
@@ -423,6 +436,23 @@ unsafe extern "system" fn window_proc(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
+
+    #[test]
+    fn shutdown_checkpoint_is_queued_only_on_the_production_query() {
+        assert_eq!(
+            session_query(WindowMode::Normal, WM_QUERYENDSESSION),
+            Some(SystemEvent::PreShutdown),
+        );
+        assert_eq!(session_query(WindowMode::Guest, WM_QUERYENDSESSION), None);
+        assert_eq!(
+            session_query(WindowMode::Disabled, WM_QUERYENDSESSION),
+            None
+        );
+        assert_eq!(session_query(WindowMode::Normal, WM_ENDSESSION), None);
+    }
+
     #[test]
     fn idle_time_survives_windows_tick_counter_wrap() {
         assert_eq!(super::idle_since(30_500, 500), 30_000);

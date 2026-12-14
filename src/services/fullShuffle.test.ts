@@ -90,6 +90,30 @@ it('догружает всю очередь и перемешивает всё 
     expect(rest).not.toEqual([...rest].sort((a, b) => a - b));
 });
 
+it('не перемешивает собственную перестановку, но после смены источника снова догружает и перемешивает', async () => {
+    fake.start(21);
+    installFullShuffle(true, SHUFFLE_TEXTS);
+    fake.player.toggleShuffle();
+    await vi.advanceTimersByTimeAsync(2000);
+    const current = fake.items[0];
+    const moved = [current, fake.items[9], ...fake.items.slice(1, 9), ...fake.items.slice(10)];
+    const host = document.createElement('div');
+    host.id = 'volna-player';
+    document.body.append(host);
+    host.setAttribute('data-volna-reordering', '');
+    fake.player.getQueue().reset(moved);
+    fake.emit('queueReset');
+    host.removeAttribute('data-volna-reordering');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fake.items).toEqual(moved);
+    expect(fake.items[0]).toBe(current);
+    fake.newSource(21, 100);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fake.items).toHaveLength(100);
+    expect(fake.items[0].id).toBe(0);
+    expect(ids(fake.items)).not.toEqual(Array.from({ length: 100 }, (_, i) => i));
+});
+
 it('если сайт перестал отдавать треки, говорит об этом на языке сайта и перемешивает загруженное', async () => {
     for (const [language, text] of [['ru', 'Сайт перестал отдавать треки, перемешаны загруженные: 300'], ['en', 'The site stopped sending tracks, shuffled the loaded ones: 300']]) {
         fake = fakePlayer(600, 300);

@@ -24,6 +24,12 @@
 .sc-panel-shell:not([open]) { display: none; }
 .sc-panel-settings .sc-panel-page, .sc-panel-settings .sc-panel-body { height: auto; }
 .sc-panel-settings .dialog { max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); }
+.sc-panel-settings .volna-proxy-recovery {
+    width: min(568px, calc(100vw - 24px));
+    height: auto;
+}
+.volna-proxy-recovery .dialog-body { padding-inline: 16px; }
+.volna-proxy-recovery-description { padding: 0 8px 8px; color: var(--text-secondary); }
 .sc-panel-settings .row .input { flex: none; width: min(154px, 52%); }
 .sc-panel-settings .row #radarZone { width: min(220px, 58%); }
 .sc-panel-history {
@@ -37,6 +43,52 @@
 .sc-panel-history .hv { user-select: auto; }
 .sc-panel-history .tip { pointer-events: none; }
 .sc-panel-history .play:focus-visible { outline-offset: -2px; }
+.volna-history-track-menu {
+    position: fixed;
+    z-index: 65;
+    min-width: 180px;
+    max-width: calc(100vw - 54px);
+    max-height: calc(100dvh - 54px);
+    overflow: auto;
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #222;
+    box-shadow: 0 8px 24px #0009;
+}
+.volna-history-track-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 9px;
+    border-radius: 4px;
+    text-align: left;
+}
+.volna-history-track-item:hover,
+.volna-history-track-item:focus-visible {
+    background: var(--film-strong);
+    outline-offset: -2px;
+}
+.volna-history-track-item svg { flex: 0 0 16px; height: 16px; color: var(--muted); }
+.volna-history-track-status {
+    position: absolute;
+    z-index: 64;
+    bottom: 14px;
+    left: 50%;
+    width: max-content;
+    max-width: calc(100% - 28px);
+    transform: translateX(-50%);
+    pointer-events: none;
+}
+.volna-history-track-status:not(:empty) {
+    padding: 7px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #222;
+    box-shadow: 0 5px 16px #0007;
+}
 .volna-recap-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--orange); flex: none; }
 .volna-wave-marks .row { gap: 12px; }
 .volna-marks-list .text { overflow-wrap: anywhere; }

@@ -199,7 +199,8 @@ function scOpenPanel(kind) {
         event.stopPropagation();
     });
     try {
-        if (kind === 'settings') scMountSettings(session);
+        if (scPanelTransport?.proxyRecovery()) scMountProxyRecovery(session);
+        else if (kind === 'settings') scMountSettings(session);
         else scMountHistory(session);
         if (typeof dialog.showModal === 'function') dialog.showModal();
         else dialog.setAttribute('open', '');
@@ -209,6 +210,29 @@ function scOpenPanel(kind) {
         console.warn('Не удалось открыть панель клиента');
         return false;
     }
+}
+
+function scMountProxyRecovery(session) {
+    const { body, close } = session;
+    const text = (ru, en) => session.page.lang === 'en' ? en : ru;
+    const card = scPanelNode('div', 'dialog volna-proxy-recovery');
+    const head = scPanelNode('header', 'dialog-head head-row');
+    const title = scPanelNode('h1', '', text('Подключение', 'Connection'));
+    title.id = 'volna-panel-title';
+    const exit = scPanelCloseButton(text('Закрыть', 'Close'));
+    session.on(exit, 'click', close);
+    head.append(title, exit);
+    const content = scPanelNode('div', 'dialog-body');
+    const description = scPanelNode('p', 'volna-proxy-recovery-description', text(
+        'Не удалось загрузить SoundCloud. Проверь подключение или отключи прокси.',
+        'Could not load SoundCloud. Check your connection or turn off the proxy.'));
+    description.id = 'volna-proxy-recovery-description';
+    session.dialog.setAttribute('aria-describedby', description.id);
+    const target = scPanelNode('div', 'volna-desktop-area');
+    content.append(description, target);
+    card.append(head, content);
+    body.append(card);
+    scDesktopSettings(session, scSettingsLabel).show('proxyRecovery', target);
 }
 
 function scPanelCover(url) {
@@ -233,6 +257,163 @@ function scHistoryMarkup(view, markup) {
     }
     const title = view.querySelector('h1');
     if (title) title.id = 'volna-panel-title';
+}
+
+function scHistoryTrackPath(path) {
+    return typeof path === 'string' && /^\/[a-z\d_-]+\/[a-z\d_-]+$/i.test(path);
+}
+
+function scHistoryTrackMenu(session, view, tip, run) {
+    const { dialog, body, root, page } = session;
+    const text = (ru, en) => page.lang === 'en' ? en : ru;
+    const menu = scPanelNode('div', 'volna-history-track-menu');
+    menu.id = 'volna-history-track-menu';
+    menu.setAttribute('role', 'menu');
+    menu.hidden = true;
+    const status = scPanelNode('div', 'volna-history-track-status');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    body.append(menu, status);
+    let origin, statusTimer, dismissedByPointer, scrollLeft, scrollTop;
+    let busy = false;
+
+    function dismiss(restoreFocus = false) {
+        if (!origin) return;
+        const row = origin;
+        origin = null;
+        row.removeAttribute('aria-expanded');
+        row.removeAttribute('aria-controls');
+        menu.hidden = true;
+        if (restoreFocus && view.contains(row)) row.focus({ preventScroll: true });
+    }
+
+    function announce(message, transient = true) {
+        window.clearTimeout(statusTimer);
+        status.textContent = message;
+        if (transient) statusTimer = window.setTimeout(() => { status.textContent = ''; }, 4500);
+    }
+
+    function open(event, keyboard) {
+        const row = event.target.closest?.('.play[data-path]');
+        if (!event.isTrusted || !view.contains(row) || !scHistoryTrackPath(row.dataset.path) || !session.active()) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (busy) return;
+        dismiss();
+        origin = row;
+        scrollLeft = view.scrollLeft;
+        scrollTop = view.scrollTop;
+        tip.hidden = true;
+        menu.setAttribute('aria-label', text('Действия с треком', 'Track actions'));
+        const buttons = [
+            ['', text('Слушать', 'Play'), 'M5 3l10 5-10 5z'],
+            ['next', text('Слушать следующим', 'Play next'), 'M2 4h7M2 8h7M2 12h5m5-5v6m-3-3h6'],
+            ['last', text('В конец очереди', 'Add to end of queue'), 'M2 4h12M2 8h12M2 12h5m5-2v5m-2.5-2.5h5'],
+        ].map(([action, label, glyph]) => {
+            const button = scPanelButton('', 'volna-history-track-item');
+            button.tabIndex = -1;
+            button.setAttribute('role', 'menuitem');
+            button.dataset.queueAction = action;
+            const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            svg.setAttribute('viewBox', '0 0 16 16');
+            svg.setAttribute('aria-hidden', 'true');
+            const icon = document.createElementNS(svg.namespaceURI, 'path');
+            icon.setAttribute('d', glyph);
+            if (action) {
+                icon.setAttribute('fill', 'none');
+                icon.setAttribute('stroke', 'currentColor');
+                icon.setAttribute('stroke-linecap', 'round');
+                icon.setAttribute('stroke-width', '1.35');
+            } else icon.setAttribute('fill', 'currentColor');
+            svg.append(icon);
+            button.append(svg, scPanelNode('span', '', label));
+            return button;
+        });
+        menu.replaceChildren(...buttons);
+        row.setAttribute('aria-expanded', 'true');
+        row.setAttribute('aria-controls', menu.id);
+        menu.hidden = false;
+        const limit = dialog.getBoundingClientRect();
+        const anchor = row.getBoundingClientRect();
+        const x = keyboard ? anchor.left + 8 : event.clientX;
+        const y = keyboard ? anchor.bottom : event.clientY;
+        menu.style.left = Math.max(limit.left + 8, Math.min(x, limit.right - menu.offsetWidth - 8)) + 'px';
+        menu.style.top = Math.max(limit.top + 8, Math.min(y, limit.bottom - menu.offsetHeight - 8)) + 'px';
+        buttons[0].focus({ preventScroll: true });
+    }
+
+    session.on(view, 'contextmenu', event => open(event, false));
+    session.on(body, 'keydown', event => {
+        if (!event.isTrusted) return;
+        if (!origin) {
+            if (!event.repeat && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) open(event, true);
+            return;
+        }
+        if (!['Escape', 'Tab', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (event.key === 'Escape' || event.key === 'Tab') {
+            dismiss(true);
+            return;
+        }
+        const items = [...menu.children];
+        const current = items.indexOf(root.activeElement);
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
+            (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+        items[next].focus({ preventScroll: true });
+    });
+    session.on(menu, 'click', async event => {
+        const button = event.target.closest('[data-queue-action]');
+        if (!event.isTrusted || busy || !origin || !menu.contains(button) || !view.contains(origin)) return;
+        const action = button.dataset.queueAction;
+        const path = origin.dataset.path;
+        busy = true;
+        dismiss(true);
+        announce(action ? text('Добавляю в очередь…', 'Adding to queue…') :
+            text('Включаю трек…', 'Starting playback…'), false);
+        try {
+            const result = await run(path, action);
+            if (!session.active()) return;
+            if (action && result === 'queued') {
+                announce(action === 'next' ? text('Добавлено следующим', 'Added to play next') :
+                    text('Добавлено в конец очереди', 'Added to the end of the queue'));
+                return;
+            }
+            if (!action && result === 'played') {
+                announce(text('Трек включён', 'Playback started'));
+                return;
+            }
+        } catch {
+            if (!session.active()) return;
+        } finally {
+            busy = false;
+        }
+        announce(action ? text('Не удалось добавить трек в очередь', 'Could not add the track to the queue') :
+            text('Не удалось включить трек', 'Could not play the track'));
+    });
+    session.on(dialog, 'pointerdown', event => {
+        dismissedByPointer = event.button === 0 && origin && !menu.contains(event.target) ? event.target : null;
+        if (origin && !menu.contains(event.target)) dismiss();
+    });
+    dialog.addEventListener('click', event => {
+        if (event.detail > 0 && event.target === dismissedByPointer) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }
+        dismissedByPointer = null;
+    }, { capture: true, signal: session.signal });
+    session.on(view, 'scroll', () => {
+        if (view.scrollLeft !== scrollLeft || view.scrollTop !== scrollTop) dismiss(true);
+    });
+    session.on(window, 'resize', () => dismiss(true));
+    session.signal.addEventListener('abort', () => window.clearTimeout(statusTimer), { once: true });
+    return target => {
+        if (target !== view) return;
+        if (origin && !view.contains(origin)) dismiss();
+        for (const row of view.querySelectorAll('.play[data-path]')) {
+            if (scHistoryTrackPath(row.dataset.path)) row.setAttribute('aria-haspopup', 'menu');
+        }
+    };
 }
 
 function scMountHistory(session) {
@@ -317,8 +498,10 @@ function scMountHistory(session) {
                     recapPending: recap && initial.recapPending === true };
             }
             if (channel === 'history:play') {
-                if (typeof args[0] !== 'string' || !/^\/[a-z\d_-]+\/[a-z\d_-]+$/i.test(args[0]) || !user ||
+                if (!scHistoryTrackPath(args[0]) || !user ||
                     !session.bindUser(await scPanelUser())) return 'not-ready';
+                if (args.length === 2 && scPanelTransport && ['next', 'last'].includes(args[1])) return request(channel, args);
+                if (args.length !== 1) return 'not-ready';
                 if (!scPanelTransport) return window.__scOpenTrack?.(args[0], false) || 'not-ready';
                 return request(channel, [args[0]]);
             }
@@ -404,6 +587,12 @@ function scMountHistory(session) {
     };
     const logMessage = message => { if (session.active()) console.warn(message); };
     const panelLog = { error: logMessage, warn: logMessage };
-    scLegacyHistory(panelDocument, panelWindow, api, scHistoryMarkup, scPanelCover, session.active, showFailure,
+    const decorate = scPanelTransport ? scHistoryTrackMenu(session, view, tip, (path, action) =>
+        action ? api.invoke('history:play', path, action) : api.invoke('history:play', path)) : null;
+    const render = decorate ? (target, markup) => {
+        scHistoryMarkup(target, markup);
+        decorate(target);
+    } : scHistoryMarkup;
+    scLegacyHistory(panelDocument, panelWindow, api, render, scPanelCover, session.active, showFailure,
         recap, exportRecap, panelLog);
 }

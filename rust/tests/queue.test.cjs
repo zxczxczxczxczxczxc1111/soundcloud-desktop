@@ -85,7 +85,7 @@ function fixture(t, { legacy = false, connect = true } = {}) {
     }
     if (connect) installRuntime();
     const adapter = window.eval(script + '\ncreateQueue();');
-    return { adapter, site, manager, installRuntime, advance: (ms) => { time += ms; } };
+    return { adapter, site, manager, window, installRuntime, advance: (ms) => { time += ms; } };
 }
 
 const titles = (tracks) => Array.from(tracks, (track) => track.title);
@@ -96,7 +96,7 @@ test('загрузчик подключается после появления 
     assert.equal(adapter.read(), null);
     installRuntime();
     assert.equal(adapter.read(), null);
-    advance(5000);
+    advance(250);
     assert.deepEqual(titles(adapter.read().tracks), ['A', 'B', 'C', 'D', 'E']);
     advance(10000);
     assert.ok(adapter.read());
@@ -105,6 +105,46 @@ test('загрузчик подключается после появления 
     assert.equal(adapter.read(), null);
     assert.equal(adapter.select(1), false);
     assert.equal(adapter.position(1), null);
+});
+
+test('если загрузчик долго не появляется, частый поиск прекращается через полторы секунды', (t) => {
+    const { adapter, advance, installRuntime, site } = fixture(t, { connect: false });
+    assert.equal(adapter.read(), null);
+    advance(1500);
+    assert.equal(adapter.read(), null);
+    installRuntime();
+    advance(4999);
+    assert.equal(adapter.read(), null);
+    assert.equal(site.probes, 0);
+    advance(1);
+    assert.ok(adapter.read());
+    assert.equal(site.probes, 1);
+});
+
+test('переставляет второе вхождение песни без перезапуска, защищая единственный сброс от shuffle', (t) => {
+    const { adapter, site, window } = fixture(t);
+    site.items[3] = track('b');
+    const [current, first, middle, chosen, last] = site.items;
+    const host = window.document.createElement('div');
+    host.id = 'volna-player';
+    window.document.body.append(host);
+    const reset = site.queue.reset;
+    site.queue.reset = (items) => {
+        assert(host.hasAttribute('data-volna-reordering'));
+        reset(items);
+    };
+    const view = adapter.read();
+    assert.notEqual(view.order[1], view.order[3]);
+    assert.equal(view.tracks[1].path, view.tracks[3].path);
+    assert(adapter.matches(view.order[3]));
+    assert(adapter.move(view.order[3], 1));
+    assert.equal(host.hasAttribute('data-volna-reordering'), false);
+    assert.deepEqual(site.items, [current, chosen, first, middle, last]);
+    assert.equal(site.index, 0);
+    assert.equal(site.playing, true);
+    assert.equal(site.items[0].sound.currentTime(), 2700);
+    assert.equal(site.resets, 1);
+    assert.equal(adapter.matches(view.order[1]), false);
 });
 
 test('старый загрузчик и повторное чтение держат ссылки, правка метаданных обновляет только нужную строку', (t) => {

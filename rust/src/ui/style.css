@@ -301,6 +301,31 @@ svg { display: block; }
 .queue-actions { display: flex; align-items: center; }
 .queue-actions .icon { width: 32px; height: 32px; }
 .queue-actions .icon svg { width: 17px; height: 17px; }
+.queue-context {
+  position: fixed;
+  z-index: 20;
+  display: grid;
+  min-width: min(178px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  box-shadow: 0 6px 24px #0009;
+  pointer-events: auto;
+}
+.queue-context:focus { outline: none; }
+.queue-context-item {
+  border: 0;
+  border-radius: 3px;
+  padding: 7px 10px;
+  background: transparent;
+  text-align: left;
+}
+.queue-context-item:not(:disabled):hover { background: var(--hover); }
+.queue-context-item:focus-visible { outline-offset: -2px; }
 .queue-page { color: var(--icon); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .queue-empty { margin: 11px 6px; color: var(--muted); font-size: 12px; }
 .queue-drawer {

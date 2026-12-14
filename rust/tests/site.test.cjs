@@ -428,3 +428,18 @@ test('explicit verification and visibility invalidate a stale profile without no
     assert.equal(f.requests(), 4);
     assert.deepEqual(changes, [11, 0, 22]);
 });
+
+test('returning to a visible Wave checks the current account without waiting for a click', async t => {
+    const f = fixture(t, { profile: 'first' });
+    assert.equal(await f.user(), 11);
+    await flush();
+    assert(f.window.document.getElementById('sc-wave'));
+    f.setHidden(true);
+    f.changeAccount(22, 'second');
+    f.setHidden(false);
+    await flush();
+    assert.equal(f.requests(), 2);
+    assert.equal(f.window.document.getElementById('sc-wave'), null);
+    await f.advance(1000);
+    assert.equal(f.requests(), 2, 'a stale identity must not produce an immediate retry loop');
+});

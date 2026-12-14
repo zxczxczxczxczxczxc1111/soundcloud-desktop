@@ -53,7 +53,7 @@ export function installVersions(core: VersionsCore): { open(target: MenuTarget):
         document.removeEventListener('keydown', onVersionsKey, true);
         const back = versionsReturn;
         versionsReturn = null;
-        if (back?.isConnected) back.focus();
+        if (back?.isConnected) back.focus({ preventScroll: true });
     }
     // Esc закрывает, Tab ходит по кругу внутри диалога
     function onVersionsKey(event: KeyboardEvent): void {
@@ -145,7 +145,8 @@ export function installVersions(core: VersionsCore): { open(target: MenuTarget):
         closeVersions();
         ensureStyle();
         const request = versionsRequest;
-        versionsReturn = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const from = document.activeElement?.shadowRoot?.activeElement ?? document.activeElement;
+        versionsReturn = from instanceof HTMLElement ? from : null;
         const back = el('div', 'scw-dialog-back');
         const dialog = el('div', 'scw-dialog');
         dialog.setAttribute('role', 'dialog');

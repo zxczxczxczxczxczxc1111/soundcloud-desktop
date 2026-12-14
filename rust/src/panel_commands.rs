@@ -26,8 +26,14 @@ pub fn parse(raw: &str, nonce: &str) -> Option<ResultMessage> {
     (reply.nonce == nonce && reply.desktop == "historyResult").then_some(reply)
 }
 
+enum Kind {
+    Play,
+    Queue,
+    Lookup,
+}
+
 #[derive(Default)]
-pub struct Pending(Vec<(Scope, u64, u64, bool, Instant)>);
+pub struct Pending(Vec<(Scope, u64, u64, Kind, Instant)>);
 
 impl Pending {
     pub fn clear(&mut self) {
@@ -45,7 +51,15 @@ impl Pending {
         if user == 0 || args.get().len() > 8192 {
             return None;
         }
-        let [argument]: [Value; 1] = serde_json::from_str(args.get()).ok()?;
+        let args: Vec<Value> = serde_json::from_str(args.get()).ok()?;
+        let (argument, queue_action, kind) = match (play, args.as_slice()) {
+            (true, [argument]) => (argument, None, Kind::Play),
+            (true, [argument, action]) if matches!(action.as_str(), Some("next" | "last")) => {
+                (argument, action.as_str(), Kind::Queue)
+            }
+            (false, [argument]) => (argument, None, Kind::Lookup),
+            _ => return None,
+        };
         if play {
             let path = argument.as_str()?;
             if !site_state::valid_action_path(path, 2)
@@ -69,10 +83,12 @@ impl Pending {
         if self.0.len() >= 16 || self.0.iter().any(|entry| entry.2 == id) {
             return None;
         }
-        self.0.push((scope, user, id, play, Instant::now()));
-        Some(
-            json!({"user":user, "session":scope.session, "id":id, "play":play, "argument":argument}),
-        )
+        self.0.push((scope, user, id, kind, Instant::now()));
+        let mut query = json!({"user":user, "session":scope.session, "id":id, "play":play, "argument":argument});
+        if let Some(action) = queue_action {
+            query["queueAction"] = json!(action);
+        }
+        Some(query)
     }
 
     pub fn finish(&mut self, scope: Scope, user: u64, reply: ResultMessage) -> Option<String> {
@@ -83,21 +99,26 @@ impl Pending {
             .0
             .iter()
             .position(|(s, owner, id, _, _)| *s == scope && *owner == user && *id == reply.id)?;
-        let (_, _, id, play, started) = self.0.swap_remove(at);
-        let valid = if play {
-            matches!(
-                reply.value.as_str(),
-                Some("played" | "superseded" | "not-ready" | "unavailable" | "failed")
-            )
-        } else {
-            reply.value.is_null()
-                || ["asked", "tracks"].iter().all(|k| {
-                    reply
-                        .value
-                        .get(k)
-                        .and_then(Value::as_array)
-                        .is_some_and(|values| values.len() <= 200)
-                })
+        let (_, _, id, kind, started) = self.0.swap_remove(at);
+        let valid = match kind {
+            Kind::Lookup => {
+                reply.value.is_null()
+                    || ["asked", "tracks"].iter().all(|k| {
+                        reply
+                            .value
+                            .get(k)
+                            .and_then(Value::as_array)
+                            .is_some_and(|values| values.len() <= 200)
+                    })
+            }
+            Kind::Play | Kind::Queue => matches!(
+                (kind, reply.value.as_str()),
+                (
+                    _,
+                    Some("superseded" | "not-ready" | "unavailable" | "failed")
+                ) | (Kind::Play, Some("played"))
+                    | (Kind::Queue, Some("queued"))
+            ),
         };
         let result = if valid && started.elapsed() < Duration::from_secs(45) {
             Ok(reply.value)
@@ -140,5 +161,65 @@ mod tests {
             .unwrap()
             .contains("unavailable"));
         assert!(pending.finish(s, 1, reply()).is_none());
+    }
+
+    #[test]
+    fn validates_queue_action_and_requires_the_matching_result() {
+        let mut pending = Pending::default();
+        let scope = Scope {
+            generation: 1,
+            session: 8,
+        };
+        let args = |value: Value| serde_json::value::to_raw_value(&value).unwrap();
+        let reply = |id, value: &str| ResultMessage {
+            nonce: "a".into(),
+            desktop: "historyResult".into(),
+            user: 7,
+            session: scope.session,
+            id,
+            value: json!(value),
+        };
+        for invalid in [
+            json!(["/artist/song", "replace"]),
+            json!(["/artist/song", null]),
+            json!(["/artist/song", "Next"]),
+            json!(["/artist/song", "last", 3]),
+            json!(["/login/user", "next"]),
+        ] {
+            assert!(pending.begin(scope, 7, 1, true, &args(invalid)).is_none());
+        }
+        assert!(pending
+            .begin(scope, 7, 1, false, &args(json!([[1], "next"])))
+            .is_none());
+        assert!(pending
+            .begin(scope, 0, 1, true, &args(json!(["/artist/song", "next"])))
+            .is_none());
+        let ordinary = pending
+            .begin(scope, 7, 1, true, &args(json!(["/artist/song"])))
+            .unwrap();
+        assert!(ordinary.get("queueAction").is_none());
+        assert!(pending
+            .finish(scope, 7, reply(1, "queued"))
+            .unwrap()
+            .contains("invalid-site-result"));
+        let next = pending
+            .begin(scope, 7, 2, true, &args(json!(["/artist/song", "next"])))
+            .unwrap();
+        assert_eq!(next["argument"], "/artist/song");
+        assert_eq!(next["play"], true);
+        assert_eq!(next["queueAction"], "next");
+        assert!(pending
+            .finish(scope, 7, reply(2, "played"))
+            .unwrap()
+            .contains("invalid-site-result"));
+        let last = pending
+            .begin(scope, 7, 3, true, &args(json!(["/artist/song", "last"])))
+            .unwrap();
+        assert_eq!(last["queueAction"], "last");
+        assert!(pending.finish(scope, 8, reply(3, "queued")).is_none());
+        assert!(pending
+            .finish(scope, 7, reply(3, "queued"))
+            .unwrap()
+            .contains("\"value\":\"queued\""));
     }
 }

@@ -344,3 +344,147 @@ test('прежний журнал вызывает сервисы с отдел�
         ]);
     } finally { probe.close(); }
 });
+
+test('запоздавшие ответы истории не заменяют последний выбранный период и день', async () => {
+    const day = 86400000;
+    const pending = [];
+    let hold = '';
+    const overview = (from, to) => ({
+        total: 1, from, to, heard: 35000, counted: 1, artistCount: 1, fresh: 1, firstAt: from,
+        artists: [], tracks: [], genres: [], heat: Array(168).fill(0),
+        wave: { from, binHours: 24, bins: Array(Math.round((to - from) / day)).fill(1) },
+    });
+    const probe = fixture({ request: (_, channel, [from, to] = []) => {
+        if (channel === 'history:init') return { signedIn: true };
+        if (channel === 'history:taste') return { artists: [], tags: [], removed: { artists: [], tags: [] } };
+        const value = channel === 'history:overview' ? overview(from, to) : { rows: [], before: null, after: null };
+        if (channel !== hold) return value;
+        return new Promise(resolve => pending.push(() => resolve(value)));
+    } });
+    try {
+        probe.scOpenPanel('history');
+        await probe.settle();
+        hold = 'history:overview';
+        assert.ok(probe.root.querySelector('[data-period="7"]'), probe.root.querySelector('#view')?.textContent);
+        probe.root.querySelector('[data-period="7"]').click();
+        probe.root.querySelector('[data-period="30"]').click();
+        await probe.settle();
+        assert.equal(pending.length, 2);
+        pending.pop()();
+        await probe.settle();
+        pending.pop()();
+        await probe.settle();
+        assert.equal(probe.root.querySelectorAll('[data-wave="period"] rect:not(.echo)').length, 30);
+
+        hold = 'history:day';
+        const [earlier, later] = [...probe.root.querySelectorAll('.pwave-x [data-day]')];
+        earlier.click();
+        later.click();
+        await probe.settle();
+        assert.equal(pending.length, 2);
+        pending.pop()();
+        await probe.settle();
+        pending.pop()();
+        await probe.settle();
+        assert.equal(probe.root.querySelector('.pwave-x [aria-pressed="true"]').dataset.day, later.dataset.day);
+    } finally { probe.close(); }
+});
+
+test('история отмечает доступные строки для меню, блокирует программный вызов и закрывается при смене аккаунта', async () => {
+    const dom = new JSDOM('<body></body>', { runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://fixture.invalid/' });
+    const { window } = dom;
+    let root;
+    const attachShadow = window.Element.prototype.attachShadow;
+    window.Element.prototype.attachShadow = function (options) {
+        root = attachShadow.call(this, options);
+        return root;
+    };
+    const at = Date.now();
+    const row = { id: 21, at, heard: 35000, dur: 70000, end: 'done', title: 'Трек', artistName: 'Группа',
+        path: '/artist/track', artwork: '', source: '', resolved: 1 };
+    const replies = {
+        'history:init': { signedIn: true, playing: 21 },
+        'history:overview': { total: 1, from: at - 86400000, to: at, heard: 35000, counted: 1, artistCount: 1,
+            fresh: 1, firstAt: at, artists: [], tracks: [{ ...row, name: row.title, plays: 1, ms: 35000 }],
+            genres: [], heat: Array(168).fill(0), wave: { from: at - 86400000, binHours: 24, bins: [0, 1] } },
+        'history:taste': { artists: [], tags: [], removed: { artists: [], tags: [] } },
+        'history:day': { rows: [row, { ...row, id: 22, path: '' }], before: null, after: null },
+    };
+    const requests = [];
+    let listener;
+    const deliver = value => listener({ data: JSON.stringify(value) });
+    window.chrome = { webview: {
+        addEventListener(_type, callback) { listener = callback; },
+        postMessage(raw) {
+            const message = JSON.parse(raw);
+            if (message.type !== 'request') return;
+            requests.push(message.channel);
+            queueMicrotask(() => deliver({ type: 'reply', id: message.id, session: message.session,
+                ok: true, value: replies[message.channel] }));
+        },
+    } };
+    try {
+        vm.runInContext(built, dom.getInternalVMContext());
+        deliver({ type: 'open', kind: 'history', user: 7, session: 11, qa: true });
+        await new Promise(resolve => setImmediate(resolve));
+        const menu = root.querySelector('[role="menu"]');
+        const rows = [...root.querySelectorAll('.play[data-path]')];
+        assert.equal(rows.length, 2);
+        for (const row of rows) {
+            assert.equal(row.getAttribute('aria-haspopup'), 'menu');
+            row.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true }));
+            row.dispatchEvent(new window.KeyboardEvent('keydown', { bubbles: true, key: 'F10', shiftKey: true }));
+            assert.equal(menu.hidden, true);
+        }
+        assert.equal(root.querySelector('#journal .row:not(.play)').hasAttribute('aria-haspopup'), false);
+        deliver({ type: 'state', user: 8, session: 11 });
+        assert.equal(window.document.getElementById('volna-client-panel'), null);
+        assert.ok(!requests.includes('history:play'));
+    } finally { window.close(); }
+});
+
+test('аварийная панель без сеанса ограничивает интерфейс и транспорт настройками прокси', async () => {
+    const dom = new JSDOM('<body></body>', { runScripts: 'outside-only', pretendToBeVisual: true, url: 'https://fixture.invalid/' });
+    const { window } = dom;
+    let root;
+    const attachShadow = window.Element.prototype.attachShadow;
+    window.Element.prototype.attachShadow = function (options) {
+        root = attachShadow.call(this, options);
+        return root;
+    };
+    const messages = [];
+    let listener;
+    const deliver = value => listener({ data: JSON.stringify(value) });
+    window.chrome = { webview: {
+        addEventListener(_type, callback) { listener = callback; },
+        postMessage(raw) {
+            const message = JSON.parse(raw);
+            messages.push(message);
+            if (message.type !== 'request') return;
+            queueMicrotask(() => deliver({ type: 'reply', id: message.id, session: message.session,
+                ok: true, value: { proxyEnabled: true, proxyHost: 'proxy.fixture.invalid', proxyPort: '3128' } }));
+        },
+    } };
+    try {
+        const transport = vm.runInContext(built + '\nscPanelTransport', dom.getInternalVMContext());
+        const recovery = { type: 'open', kind: 'settings', user: 0, session: 11,
+            proxyRecovery: true, settings: { siteLanguage: 'en' } };
+        deliver({ ...recovery, kind: 'history' });
+        deliver({ ...recovery, user: 7 });
+        assert.equal(root, undefined);
+        deliver(recovery);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.match(root.querySelector('#volna-proxy-recovery-description').textContent, /Could not load SoundCloud/);
+        assert.equal(root.getElementById('proxyHost').value, 'proxy.fixture.invalid');
+        assert.equal(root.querySelector('.nav-list, .volna-updates, #webhookUrl'), null);
+        await assert.rejects(transport.request('desktop:get', []));
+        await assert.rejects(transport.request('history:init', []));
+        assert.equal(transport.action('reload'), false);
+        assert.equal(transport.apply('reduceMotion', true), false);
+        assert.deepEqual(messages.filter(message => message.type === 'request').map(message => message.channel), ['platform:get']);
+        root.querySelector('button[aria-label="Close"]').click();
+        assert.deepEqual(messages.at(-1), { type: 'close', session: 11 });
+        assert.equal(window.document.getElementById('volna-client-panel'), null);
+        assert.equal(transport.proxyRecovery(), false);
+    } finally { window.close(); }
+});

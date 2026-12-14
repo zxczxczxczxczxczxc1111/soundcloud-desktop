@@ -8,6 +8,7 @@ function createQueue() {
     let probed = new WeakMap();
     let player = null;
     let nextProbe = 0;
+    let quickProbeUntil;
     let nextId = 0;
     let published = null;
     let edit = null;
@@ -16,7 +17,9 @@ function createQueue() {
     function findPlayer() {
         const now = Date.now();
         if (now < nextProbe) return null;
-        nextProbe = now + 5000;
+        // Загрузчик сайта часто появляется сразу после первого снимка.
+        quickProbeUntil ??= now + 1500;
+        nextProbe = now + (now < quickProbeUntil ? 250 : 5000);
         const name = '__volnaQueue' + now + Math.random().toString(36).slice(2);
         const remember = (require) => {
             if (!disposed && require?.c) runtimes.add(require);
@@ -236,6 +239,14 @@ function createQueue() {
         });
     }
 
+    function matches(id) {
+        return action((live) => {
+            const at = published.view.order.indexOf(id);
+            return live.items.length === published.items.length && at >= 0 &&
+                playable(live.items[at]?.sound) && stillPublic(live.items[at], at);
+        });
+    }
+
     function position(expectedId) {
         if (disposed || !published || published.view.id !== expectedId || !player) return null;
         try {
@@ -252,7 +263,14 @@ function createQueue() {
     }
 
     function replaceFuture(live, items) {
-        live.queue.reset(items.slice());
+        const host = document.getElementById('volna-player');
+        const marker = 'data-volna-reordering';
+        host?.setAttribute(marker, '');
+        try {
+            live.queue.reset(items.slice());
+        } finally {
+            host?.removeAttribute(marker);
+        }
         const after = capture();
         return after?.queue === live.queue && after.index === live.index
             && after.current === live.current && after.sound === live.sound && after.path === live.path
@@ -300,5 +318,5 @@ function createQueue() {
         probed = new WeakMap();
     }
 
-    return { read, select, move, resetOrder, position, dispose };
+    return { read, select, matches, move, resetOrder, position, dispose };
 }

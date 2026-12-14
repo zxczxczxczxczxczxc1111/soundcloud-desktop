@@ -41,6 +41,7 @@ function fixture(initial = {}, language) {
     };
     const deck = {
         getState: () => state,
+        matchesQueue: id => state.order.includes(id),
         subscribe(fn) {
             listener = fn;
             return () => { listener = null; };
@@ -75,6 +76,109 @@ function pointer(window, type, target, pointerId = 1) {
     Object.defineProperties(event, { pointerId: { value: pointerId }, isPrimary: { value: true } });
     target.dispatchEvent(event);
 }
+
+for (const language of ["ru", "en"]) test(`гостевое меню очереди (${language}) не спорит с меню Волны`, () => {
+    const probe = fixture({ tracks: [track(1, { path: "/artist/first" }), track(2, { path: "/artist/same" }),
+        track(3, { path: "/artist/same" }), track(4, { path: "/artist/last" })], order: [1, 2, 3, 4], shuffle: true }, language);
+    const { window, root, calls } = probe;
+    const menu = () => root.querySelector(".queue-context");
+    const right = (target, point = {}) => {
+        const event = new window.MouseEvent("contextmenu", { bubbles: true, composed: true, cancelable: true, button: 2, ...point });
+        target.dispatchEvent(event);
+        return event;
+    };
+    const row = id => root.querySelector(`.queue-row[data-id="${id}"] .row-title`);
+    try {
+        probe.button("expand").click();
+        probe.button("fullscreen").click();
+        assert.equal(right(row(1)).defaultPrevented, false);
+        assert.equal(right(root.querySelector(".queue-head")).defaultPrevented, false);
+        assert.equal(right(root.querySelector(".cover-art")).defaultPrevented, false);
+        const handled = e => e.preventDefault();
+        window.document.addEventListener("contextmenu", handled);
+        right(row(3));
+        assert.equal(menu(), null);
+        window.document.removeEventListener("contextmenu", handled);
+
+        assert.equal(right(row(3), { clientX: 10000, clientY: 10000 }).defaultPrevented, true);
+        assert(Number.parseInt(menu().style.left) < window.innerWidth);
+        assert(Number.parseInt(menu().style.top) < window.innerHeight);
+        const items = [...menu().querySelectorAll('[role="menuitem"]')];
+        assert.deepEqual(items.map(item => item.textContent), language === "ru" ? ["Слушать следующим", "В конец очереди"] : ["Play next", "Add to queue"]);
+        items[0].click();
+        assert.deepEqual(calls, [["move", 3, 1]]);
+        assert.equal(menu(), null);
+        assert.equal(root.activeElement, row(3));
+
+        right(row(3));
+        assert.equal(root.activeElement.textContent, items[0].textContent);
+        root.activeElement.dispatchEvent(new window.KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+        assert.equal(root.activeElement.textContent, items[1].textContent);
+        root.activeElement.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        assert.equal(root.activeElement, row(3));
+        assert(root.querySelector(".cover-layout"));
+
+        right(row(3));
+        menu().querySelectorAll("button")[1].click();
+        assert.deepEqual(calls, [["move", 3, 1], ["move", 3, 3]]);
+        right(row(3));
+        root.querySelector(".queue-list").dispatchEvent(new window.Event("scroll"));
+        assert.equal(menu(), null);
+        right(row(3));
+        probe.update({ id: 2, trackRevision: 2 });
+        assert.equal(menu(), null);
+        probe.update({ visible: false });
+        assert.equal(right(row(3)).defaultPrevented, false);
+    } finally { probe.close(); }
+});
+
+test("меню размечает все виды и двигает конкретный экземпляр одинакового трека", () => {
+    const path = "/artist/first";
+    const duplicate = "/artist/same";
+    const probe = fixture({ tracks: [track(1, { path }), track(2, { path: duplicate }), track(3, { path: duplicate }),
+        track(4, { path: "/artist/last" })], order: [1, 2, 3, 4], shuffle: true });
+    const { window, root, calls } = probe;
+    const right = node => node.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, composed: true, cancelable: true }));
+    const choose = (node, action, detail = { action }) => node.dispatchEvent(new window.CustomEvent("volna-player-queue-move", { bubbles: true, cancelable: true, detail }));
+    try {
+        assert.equal(root.querySelector(".deck-open").dataset.volnaTrackPath, path);
+        probe.button("queue").click();
+        assert.equal(root.querySelector(".queue-drawer .queue-row[data-id='3']").dataset.volnaTrackPath, duplicate);
+        probe.button("expand").click();
+        assert.equal(root.querySelector(".wave-art").dataset.volnaTrackPath, path);
+        assert.equal(root.querySelector(".now-artist").dataset.volnaTrackPath, path);
+        assert.equal(root.querySelector(".queue-wave .queue-row[data-id='3']").dataset.volnaTrackPath, duplicate);
+        probe.button("fullscreen").click();
+        assert.equal(root.querySelector(".cover-art").dataset.volnaTrackPath, path);
+        assert.equal(root.querySelector(".now-title").getAttribute("aria-haspopup"), "menu");
+        assert.equal(root.querySelector('.queue-head').hasAttribute('data-volna-track-path'), false);
+        const row = root.querySelector(".queue-cover .queue-row[data-id='3'] .row-title");
+        right(row);
+        assert.equal(choose(row, "queue-next"), false);
+        right(row);
+        assert.equal(choose(row, "queue-last"), false);
+        assert.deepEqual(calls, [["move", 3, 1], ["move", 3, 3]]);
+        right(row);
+        probe.update({ id: 2, trackRevision: 2 });
+        assert.equal(choose(row, "queue-last"), true);
+        assert.equal(calls.length, 2);
+        probe.update({ can: { queue: true, toggle: true, edit: false } });
+        const next = root.querySelector(".queue-cover .queue-row[data-id='3'] .row-title");
+        const last = root.querySelector(".queue-cover .queue-row[data-id='4'] .row-title");
+        right(next);
+        assert.equal(choose(next, "queue-next"), false);
+        right(last);
+        assert.equal(choose(last, "queue-last"), false);
+        const past = root.querySelector(".queue-cover .queue-row[data-id='1'] .row-title");
+        right(past);
+        const replay = { action: "queue-next" };
+        assert.equal(choose(past, "queue-next", replay), false);
+        assert.equal(replay.add(), true);
+        probe.update({ id: 3, trackRevision: 3 });
+        assert.equal(replay.add(), false);
+        assert.equal(calls.length, 2);
+    } finally { probe.close(); }
+});
 
 test("создаёт Shadow DOM и держит место после добавленного сайтом контейнера", async () => {
     const probe = fixture();

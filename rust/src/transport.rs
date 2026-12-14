@@ -44,7 +44,7 @@ use wry::{WebView, WebViewExtWindows};
 
 use crate::{
     browser, panel,
-    site_state::{Settings, SiteState, TrackInfo, TrackMeta, MAX_SAFE_INT},
+    site_state::{valid_setting, Settings, SiteState, TrackInfo, TrackMeta, MAX_SAFE_INT},
     update, HostEvent,
 };
 
@@ -192,15 +192,7 @@ impl Transport {
         if worker.is_some() {
             return true;
         }
-        {
-            let mut queue = self.shared.queue.lock().unwrap();
-            *queue = Queue {
-                next: queue.next,
-                response_count: queue.response_count,
-                response_bytes: queue.response_bytes,
-                ..Queue::default()
-            };
-        }
+        self.shared.queue.lock().unwrap().reset_for_worker();
         let coordinator = self.shared.clone();
         let storage = self.storage.clone();
         *worker = thread::Builder::new()
@@ -272,6 +264,16 @@ impl Transport {
     pub fn notify(&self, user: u64, channel: &str, args: &impl Serialize) {
         if let Ok(args) = to_raw_value(args) {
             self.shared.submit(None, user, channel, args);
+        }
+    }
+
+    pub fn backup_site_settings(&self, values: &Settings) {
+        if cfg!(feature = "qa") || values.is_empty() {
+            return;
+        }
+        let mut queue = self.shared.queue.lock().unwrap();
+        if !queue.stopping && queue.remember_backup_site_settings(values) {
+            self.shared.ready.notify_all();
         }
     }
 
@@ -616,6 +618,8 @@ struct Queue {
     next: u64,
     pending: HashMap<u64, Ticket>,
     outgoing: VecDeque<Request>,
+    backup_site_settings: Settings,
+    send_backup_site_settings: bool,
     playback: PlaybackQueue,
     incognito: VecDeque<Request>,
     awaiting: Option<u64>,
@@ -631,8 +635,20 @@ struct Queue {
 }
 
 impl Queue {
+    fn reset_for_worker(&mut self) {
+        let backup_site_settings = std::mem::take(&mut self.backup_site_settings);
+        *self = Self {
+            next: self.next,
+            response_count: self.response_count,
+            response_bytes: self.response_bytes,
+            send_backup_site_settings: !backup_site_settings.is_empty(),
+            backup_site_settings,
+            ..Self::default()
+        };
+    }
+
     fn has_work(&self) -> bool {
-        self.has_fast() || !self.outgoing.is_empty()
+        self.has_fast() || self.send_backup_site_settings || !self.outgoing.is_empty()
     }
 
     fn has_fast(&self) -> bool {
@@ -655,7 +671,24 @@ impl Queue {
 
     fn can_take_request(&self) -> bool {
         (self.has_fast() && self.awaiting_fast.is_none())
-            || (!self.outgoing.is_empty() && self.awaiting.is_none())
+            || ((self.send_backup_site_settings || !self.outgoing.is_empty())
+                && self.awaiting.is_none())
+    }
+
+    fn remember_backup_site_settings(&mut self, values: &Settings) -> bool {
+        let changed = values
+            .iter()
+            .filter(|(key, value)| {
+                self.backup_site_settings.get(*key) != Some(*value) && valid_setting(key, value)
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<Settings>();
+        if changed.is_empty() {
+            return false;
+        }
+        self.backup_site_settings.extend(changed);
+        self.send_backup_site_settings = true;
+        true
     }
 
     fn next_id(&mut self) -> u64 {
@@ -673,6 +706,14 @@ impl Queue {
         }
         if self.awaiting.is_some() {
             return None;
+        }
+        // A single reserved slot coalesces changes and reaches the ordinary worker lane before a queued backup.
+        if std::mem::take(&mut self.send_backup_site_settings) {
+            if let Ok(args) = to_raw_value(&[&self.backup_site_settings]) {
+                let request = self.notice("desktop:backup-site-settings", 0, args, None, false);
+                self.awaiting = Some(request.id);
+                return Some(request);
+            }
         }
         let request = self.outgoing.pop_front()?;
         self.awaiting = Some(request.id);
@@ -1471,6 +1512,47 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_settings_precede_the_copy_and_survive_reconnecting_the_worker() {
+        let mut queue = Queue {
+            next: 1,
+            ..Queue::default()
+        };
+        let original: Settings =
+            serde_json::from_value(serde_json::json!({"siteLanguage":"ru","fullShuffle":true}))
+                .unwrap();
+        let latest: Settings =
+            serde_json::from_value(serde_json::json!({"siteLanguage":"en","webhookUrl":"fixture"}))
+                .unwrap();
+        assert!(queue.remember_backup_site_settings(&original));
+        assert!(queue.remember_backup_site_settings(&latest));
+        assert!(!queue.remember_backup_site_settings(&latest));
+        let backup = queue.notice(
+            "desktop:backup",
+            0,
+            to_raw_value(&[] as &[Value]).unwrap(),
+            None,
+            false,
+        );
+        queue.outgoing.push_back(backup);
+
+        let first = queue.take_request().unwrap();
+        assert_eq!(first.channel, "desktop:backup-site-settings");
+        assert_eq!(
+            first.args.get(),
+            r#"[{"fullShuffle":true,"siteLanguage":"en"}]"#
+        );
+        assert!(queue.take_request().is_none());
+        queue.awaiting = None;
+        assert_eq!(queue.take_request().unwrap().channel, "desktop:backup");
+
+        queue.reset_for_worker();
+        assert!(!queue.remember_backup_site_settings(&latest));
+        let replayed = queue.take_request().unwrap();
+        assert_eq!(replayed.channel, first.channel);
+        assert_eq!(replayed.args.get(), first.args.get());
+    }
 
     #[test]
     fn flush_ack_requires_the_nonce_and_exact_shape() {

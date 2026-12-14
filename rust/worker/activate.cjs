@@ -8,10 +8,12 @@ const maxAccounts = 32;
 const maxConfig = 512 * 1024;
 const registryName = 'PlatformV1.json';
 const legacyIntentName = 'LegacyImportPendingV1.json';
+const backupIntentName = 'BackupImportPendingV1.json';
 const legacyPlatformKeys = ['minimize_to_tray', 'navigation_controls_enabled', 'ad_blocker'];
 const receiptName = 'FromElectronV1.json';
 const hexHash = /^[a-f0-9]{64}$/;
 const stampPattern = /^\d{1,20}:\d{1,20}$/;
+const configTempPattern = /^PlatformV1\.[a-f0-9-]{36}\.tmp$/;
 const control = /\p{Cc}/u;
 const protectedHosts = [
     'soundcloud.com', 'sndcdn.com', 'soundcloud.app.goo.gl', 'accounts.google.com',
@@ -104,26 +106,54 @@ function ordinary(path, kind) {
     return info;
 }
 
-function readConfig(path) {
-    try {
-        const info = ordinary(path, 'isFile');
-        if (info.size > BigInt(maxConfig)) return null;
-        const bytes = fs.readFileSync(path);
-        if (bytes.length > maxConfig) return null;
-        const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-        const config = JSON.parse(text);
-        return validConfig(config) && !hasDuplicateFields(text) ? { config, bytes, ino: info.ino, dev: info.dev } : null;
-    } catch (error) {
+function readConfig(path, { expected, linked } = {}) {
+    let info;
+    try { info = fs.lstatSync(path, { bigint: true }); }
+    catch (error) {
         if (error.code !== 'ENOENT') return null;
         return { config: { schema: 1, active: 'default', accounts: [newAccount('default', 'Основной аккаунт')] }, bytes: null };
     }
+    try {
+        // Только восстановление незавершённого переноса может подтвердить обе ссылки по журналу.
+        const sameLink = () => linked && info.nlink === 2n && stampOf(info) === linked.stamp &&
+            sameFile(info, ordinary(linked.path, 'isFile'));
+        if ((expected && stampOf(info) !== expected) || (info.nlink !== 1n && !sameLink()) ||
+            !sameFile(info, ordinary(path, 'isFile'))) return null;
+        const bytes = readMetadata(path, info, maxConfig);
+        if (info.nlink !== 1n && !sameLink()) return null;
+        const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+        const config = JSON.parse(text);
+        return validConfig(config) && !hasDuplicateFields(text) ? { config, bytes, info } : null;
+    } catch { return null; }
 }
 
 function unchanged(path, original) {
     const current = readConfig(path);
     if (!current) return false;
     if (!original.bytes) return current.bytes === null;
-    return current.ino === original.ino && current.dev === original.dev && original.bytes.equals(current.bytes);
+    return !!current.bytes && sameFile(current.info, original.info) && original.bytes.equals(current.bytes);
+}
+
+function backupPlatformSettings(storage) {
+    const profile = dirname(storage);
+    const defaultProfile = basename(profile).toLowerCase() === 'volnapreview';
+    const id = defaultProfile ? 'default' : basename(profile);
+    const root = defaultProfile ? profile : dirname(dirname(profile));
+    if (basename(storage).toLowerCase() !== 'storagev1' || basename(root).toLowerCase() !== 'volnapreview' ||
+        (!defaultProfile && (basename(dirname(profile)).toLowerCase() !== 'accounts' || !/^account-\d\d$/.test(id)))) {
+        return { values: {}, incomplete: false };
+    }
+    const skipped = { values: {}, incomplete: true };
+    try {
+        ordinary(storage, 'isDirectory');
+        const path = join(root, registryName);
+        const registry = readConfig(path);
+        if (registry?.bytes === null) return { values: {}, incomplete: !defaultProfile };
+        if (registry?.config.active !== id || !unchanged(path, registry)) return skipped;
+        const settings = registry.config.accounts.find(account => account.id === id)?.settings;
+        return { incomplete: false, values: { minimizeToTray: settings.minimize_to_tray,
+            navigationControlsEnabled: settings.navigation_controls_enabled, adBlocker: settings.ad_blocker } };
+    } catch { return skipped; }
 }
 
 function writeVerified(fd, path, config) {
@@ -131,7 +161,8 @@ function writeVerified(fd, path, config) {
     if (bytes.length > maxConfig) throw new Error('platform-config');
     fs.writeFileSync(fd, bytes);
     fs.fsyncSync(fd);
-    if (!readConfig(path)?.bytes?.equals(bytes)) throw new Error('platform-config');
+    const expected = stampOf(fs.fstatSync(fd, { bigint: true }));
+    if (!readConfig(path, { expected })?.bytes?.equals(bytes)) throw new Error('platform-config');
 }
 
 function identity(path) {
@@ -168,7 +199,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const configHash = snapshot => snapshot.bytes === null ? null : sha256(snapshot.bytes);
 const stampOf = info => info.dev + ':' + info.ino;
 const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size
-    && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.nlink === b.nlink;
+    && a.birthtimeNs === b.birthtimeNs && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.nlink === b.nlink;
 
 function optionalOrdinary(path, kind) {
     try { return ordinary(path, kind); }
@@ -207,15 +238,19 @@ function legacyRead(path, info, consume) {
     } finally { fs.closeSync(fd); }
 }
 
-function readLegacyJson(path, info, limit) {
+function readMetadata(path, info, limit) {
     if (info.size > BigInt(limit)) throw new Error('legacy-metadata-size');
-    const text = legacyRead(path, info, fd => {
+    return legacyRead(path, info, fd => {
         const bytes = Buffer.alloc(Number(info.size) + 1);
         let length = 0;
         for (let count; length < bytes.length && (count = fs.readSync(fd, bytes, length, bytes.length - length, length));) length += count;
         if (BigInt(length) !== info.size) throw new Error('legacy-copy-changed');
-        return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
+        return bytes.subarray(0, length);
     });
+}
+
+function readLegacyJson(path, info, limit) {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(readMetadata(path, info, limit));
     const value = JSON.parse(text);
     if (hasDuplicateFields(text)) throw new Error('legacy-metadata-fields');
     return value;
@@ -281,7 +316,7 @@ function intentShape(value, name) {
         (value.original === null || (typeof value.original === 'string' && hexHash.test(value.original))) &&
         [value.published, value.digest].every(hash => typeof hash === 'string' && hexHash.test(hash)) &&
         exact(value.settings, legacyPlatformKeys) && Object.values(value.settings).every(bool) && bool(value.activate) &&
-        typeof value.configTemp === 'string' && /^PlatformV1\.[a-f0-9-]{36}\.tmp$/.test(value.configTemp);
+        typeof value.configTemp === 'string' && configTempPattern.test(value.configTemp);
 }
 
 function unlinkOwned(path, stamp) {
@@ -291,8 +326,7 @@ function unlinkOwned(path, stamp) {
     fs.unlinkSync(path);
 }
 
-function saveIntent(root, record) {
-    const path = join(root, legacyIntentName);
+function saveIntent(path, record, previous) {
     const temp = path + '.' + randomUUID() + '.tmp';
     const fd = fs.openSync(temp, 'wx');
     let stamp;
@@ -302,7 +336,10 @@ function saveIntent(root, record) {
             fs.writeFileSync(fd, JSON.stringify(record), 'utf8');
             fs.fsyncSync(fd);
         } finally { fs.closeSync(fd); }
-        fs.linkSync(temp, path);
+        if (previous) {
+            if (!sameFile(previous, ordinary(path, 'isFile'))) throw new Error('legacy-intent-changed');
+            fs.renameSync(temp, path);
+        } else fs.linkSync(temp, path);
     } finally {
         try { if (stamp) unlinkOwned(temp, stamp); }
         catch { console.warn('legacy-intent-temp-cleanup-failed'); }
@@ -318,22 +355,21 @@ function legacyNext(root, original, account) {
     return next;
 }
 
-function publishLegacyRegistry(path, original, next, verifyStorage) {
-    const temp = join(dirname(path), 'PlatformV1.' + randomUUID() + '.tmp');
+function renewLegacyConfig(root, markerInfo, record, next) {
+    const temp = join(root, 'PlatformV1.' + randomUUID() + '.tmp');
     const fd = fs.openSync(temp, 'wx');
     let stamp;
+    let updated = false;
     try {
         try {
             stamp = stampOf(fs.fstatSync(fd, { bigint: true }));
             writeVerified(fd, temp, next);
         } finally { fs.closeSync(fd); }
-        if (!verifyStorage()) throw new Error('legacy-copy-changed');
-        if (!unchanged(path, original)) return false;
-        if (original.bytes) fs.renameSync(temp, path);
-        else fs.linkSync(temp, path);
-        return true;
+        const intent = saveIntent(join(root, legacyIntentName), { ...record, configTemp: basename(temp), configTempId: stamp }, markerInfo);
+        updated = true;
+        return { configTemp: temp, configStamp: stamp, markerStamp: intent.stamp };
     } finally {
-        try { if (stamp) unlinkOwned(temp, stamp); }
+        try { if (!updated && stamp) unlinkOwned(temp, stamp); }
         catch { console.warn('legacy-registry-temp-cleanup-failed'); }
     }
 }
@@ -346,7 +382,10 @@ function recoverLegacyImport({ root, name }) {
         const record = readLegacyJson(marker, markerInfo, 4096);
         if (!validName(name) || !intentShape(record, name)) return fail('invalid-legacy-intent');
         const path = join(root, registryName);
-        const original = readConfig(path);
+        let configTemp = join(root, record.configTemp);
+        let configStamp = record.configTempId;
+        let markerStamp = stampOf(markerInfo);
+        const original = readConfig(path, record.original === null ? { linked: { path: configTemp, stamp: configStamp } } : {});
         if (!original) return fail('platform-config');
         const home = join(root, 'Accounts');
         const stage = join(home, record.stage);
@@ -385,18 +424,34 @@ function recoverLegacyImport({ root, name }) {
             const next = legacyNext(root, original, account);
             if ((next.active === record.id) !== record.activate ||
                 sha256(Buffer.from(JSON.stringify(next))) !== record.published) return fail('platform-config-changed');
+            const stagedConfig = readConfig(configTemp, { expected: configStamp });
+            if (!stagedConfig || (stagedConfig.bytes && configHash(stagedConfig) !== record.published)) {
+                return fail('platform-config-changed');
+            }
+            if (!stagedConfig.bytes) {
+                // Записываем новый файл в журнал до публикации реестра: повтор проверяет именно эту пару.
+                ({ configTemp, configStamp, markerStamp } = renewLegacyConfig(root, markerInfo, record, next));
+            }
             if (!targetInfo && !installLegacyTarget(prepared, target, record.target)) return fail('profile-occupied');
             if (!installedInfo) {
                 if (identity(target) !== record.target || fs.readdirSync(target).length) return fail('legacy-copy-changed');
                 fs.renameSync(storage, installed);
             }
-            if (identity(installed) !== record.storage || identity(target) !== record.target) return fail('legacy-copy-changed');
-            if (!publishLegacyRegistry(path, original, next, () => identity(target) === record.target &&
-                fs.readdirSync(target).length === 1 && legacyDigest(installed) === record.digest)) return fail('platform-config-changed');
+            if (identity(installed) !== record.storage || identity(target) !== record.target ||
+                fs.readdirSync(target).length !== 1 || legacyDigest(installed) !== record.digest) return fail('legacy-copy-changed');
+            const ready = readConfig(configTemp, { expected: configStamp });
+            if (!ready?.bytes || configHash(ready) !== record.published || !unchanged(path, original)) {
+                return fail('platform-config-changed');
+            }
+            if (original.bytes) fs.renameSync(configTemp, path);
+            else fs.linkSync(configTemp, path);
         }
-        unlinkOwned(marker, stampOf(markerInfo));
+        unlinkOwned(configTemp, configStamp);
+        const committed = readConfig(path);
+        if (!committed?.bytes || stampOf(committed.info) !== (published ? stampOf(original.info) : configStamp) ||
+            configHash(committed) !== record.published) return fail('platform-config-changed');
+        unlinkOwned(marker, markerStamp);
         try {
-            unlinkOwned(join(root, record.configTemp), record.configTempId);
             const info = optionalOrdinary(stage, 'isDirectory');
             if (info && stampOf(info) === record.staging && fs.readdirSync(stage).length === 0) fs.rmdirSync(stage);
         } catch { console.warn('legacy-import-cleanup-failed'); }
@@ -406,12 +461,53 @@ function recoverLegacyImport({ root, name }) {
     }
 }
 
+function recoverBackupRegistry(root) {
+    const marker = join(root, backupIntentName);
+    try {
+        const markerInfo = optionalOrdinary(marker, 'isFile');
+        if (!markerInfo) return true;
+        const record = readLegacyJson(marker, markerInfo, 4096);
+        if (!exact(record, ['schema', 'id', 'target', 'storage', 'stage', 'staging', 'published', 'configTemp', 'configTempId']) ||
+            record.schema !== 1 || typeof record.id !== 'string' || !/^account-(?:0[1-9]|[12]\d|3[0-2])$/.test(record.id) ||
+            typeof record.stage !== 'string' || !/^\.pending-import-[a-zA-Z0-9]{6}$/.test(record.stage) ||
+            ![record.target, record.storage, record.staging, record.configTempId].every(stamp => typeof stamp === 'string' && stampPattern.test(stamp)) ||
+            typeof record.published !== 'string' || !hexHash.test(record.published) ||
+            typeof record.configTemp !== 'string' || !configTempPattern.test(record.configTemp)) return false;
+        const home = join(root, 'Accounts');
+        const target = join(home, record.id);
+        const storage = join(target, 'StorageV1');
+        if (identity(target) !== record.target || identity(storage) !== record.storage) return false;
+        const path = join(root, registryName);
+        const linked = { path: join(root, record.configTemp), stamp: record.configTempId };
+        const matches = snapshot => snapshot?.bytes && stampOf(snapshot.info) === linked.stamp &&
+            configHash(snapshot) === record.published && snapshot.config.active === 'default' &&
+            snapshot.config.accounts.length === 2 && snapshot.config.accounts.some(account => account.id === record.id);
+        const current = readConfig(path, { linked });
+        if (!current) return false;
+        if (current.bytes) {
+            if (!matches(current)) return false;
+        } else {
+            if (!matches(readConfig(linked.path, { expected: linked.stamp }))) return false;
+            fs.linkSync(linked.path, path);
+        }
+        unlinkOwned(linked.path, linked.stamp);
+        if (!matches(readConfig(path))) return false;
+        unlinkOwned(marker, stampOf(markerInfo));
+        try {
+            const stage = join(home, record.stage);
+            const info = optionalOrdinary(stage, 'isDirectory');
+            if (info && stampOf(info) === record.staging && fs.readdirSync(stage).length === 0) fs.rmdirSync(stage);
+        } catch { console.warn('backup-import-cleanup-failed'); }
+        return true;
+    } catch { return false; }
+}
+
 async function importProfile({ root, name, restore, legacy = false }) {
     if (!validName(name)) return fail('invalid-profile-name');
     if (legacy) {
         const recovered = recoverLegacyImport({ root, name });
         if (recovered) return recovered;
-    }
+    } else if (!recoverBackupRegistry(root)) return fail('platform-config');
     const path = join(root, registryName);
     const original = readConfig(path);
     if (!original) return fail('platform-config');
@@ -453,6 +549,7 @@ async function importProfile({ root, name, restore, legacy = false }) {
     let tree;
     let tempFile;
     let intent;
+    const recoveryReason = legacy ? 'legacy-recovery-needed' : 'platform-save';
     try {
         fs.mkdirSync(storage);
         const result = await restore(storage);
@@ -467,6 +564,12 @@ async function importProfile({ root, name, restore, legacy = false }) {
             legacyReceipt(storage);
             Object.assign(account.settings, platform);
             next = legacyNext(root, original, account);
+        } else if (result.platform) {
+            for (const key of legacyPlatformKeys) {
+                if (!Object.hasOwn(result.platform, key)) continue;
+                if (!bool(result.platform[key])) return fail('platform-save');
+                account.settings[key] = result.platform[key];
+            }
         }
         const fd = fs.openSync(temp, 'wx');
         try {
@@ -482,7 +585,7 @@ async function importProfile({ root, name, restore, legacy = false }) {
             const targetStamp = identity(prepared);
             const digest = legacyDigest(storage);
             if (!unchanged(path, original)) return fail('platform-config-changed');
-            intent = saveIntent(root, {
+            intent = saveIntent(join(root, legacyIntentName), {
                 schema: 1, id, name, stage: basename(stage), target: targetStamp, staging: staged, storage: identity(storage),
                 original: configHash(original), published: sha256(Buffer.from(JSON.stringify(next))),
                 settings: platform, activate: next.active === id, digest,
@@ -513,11 +616,21 @@ async function importProfile({ root, name, restore, legacy = false }) {
             intent = undefined;
             return fail('platform-config-changed');
         }
+        if (!legacy && !original.bytes) {
+            intent = saveIntent(join(root, backupIntentName), {
+                schema: 1, id, target: own, storage: identity(installed), stage: basename(stage), staging: staged,
+                published: sha256(Buffer.from(JSON.stringify(next))), configTemp: basename(temp), configTempId: stampOf(tempFile),
+            });
+        }
         if (original.bytes) fs.renameSync(temp, path);
         else fs.linkSync(temp, path);
         if (intent) {
-            try { unlinkOwned(intent.path, intent.stamp); }
-            catch { return fail('legacy-recovery-needed'); }
+            try {
+                // Пока журнал на месте, повтор может подтвердить обе ссылки после сбоя.
+                unlinkOwned(temp, stampOf(tempFile));
+                unlinkOwned(intent.path, intent.stamp);
+            }
+            catch { return fail(recoveryReason); }
             intent = undefined;
         }
         return { ...result, id, active: next.active === id, path: join('Accounts', id, 'StorageV1', 'wave') };
@@ -525,12 +638,12 @@ async function importProfile({ root, name, restore, legacy = false }) {
         if (own && !rollback(target, own, storage, moved ? installed : null, tree)) return fail('rollback-needed');
         if (intent) {
             try { unlinkOwned(intent.path, intent.stamp); }
-            catch { return fail('legacy-recovery-needed'); }
+            catch { return fail(recoveryReason); }
             intent = undefined;
         }
         return fail('platform-save');
     } finally {
-        if (tempFile) {
+        if (tempFile && !intent) {
             try {
                 const info = ordinary(temp, 'isFile');
                 if (info.ino === tempFile.ino && info.dev === tempFile.dev) fs.unlinkSync(temp);
@@ -546,6 +659,6 @@ async function importProfile({ root, name, restore, legacy = false }) {
     }
 }
 
-const activeAccount = (root) => readConfig(join(root, registryName))?.config.active ?? null;
+const activeAccount = (root) => recoverBackupRegistry(root) ? readConfig(join(root, registryName))?.config.active ?? null : null;
 
-module.exports = { activeAccount, importProfile, recoverLegacyImport, validName };
+module.exports = { activeAccount, backupPlatformSettings, importProfile, recoverLegacyImport, validName };

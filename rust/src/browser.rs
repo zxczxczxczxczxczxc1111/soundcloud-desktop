@@ -1,6 +1,8 @@
 use std::{
+    cell::Cell,
     collections::VecDeque,
     error::Error,
+    rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -11,13 +13,20 @@ use std::{
 use tao::{event_loop::EventLoopProxy, window::Window};
 use url::Url;
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, HistoryChangedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, ContentLoadingEventHandler,
+    HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
         COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+        COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET, COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED,
+        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
         COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+        COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE, COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
+        COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED,
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
     SourceChangedEventHandler,
@@ -34,6 +43,11 @@ use wry::{
 
 use crate::{assets, panel, platform, profile::Instance, windowing::Zoom, HostEvent};
 
+pub struct SiteView {
+    pub webview: WebView,
+    pub network: Rc<Cell<NetworkPage>>,
+}
+
 pub fn create(
     window: &Window,
     context: &mut WebContext,
@@ -42,7 +56,7 @@ pub fn create(
     generation: Arc<AtomicU64>,
     platform: &platform::Platform,
     instance: Instance,
-) -> Result<WebView, Box<dyn Error>> {
+) -> Result<SiteView, Box<dyn Error>> {
     let popup_proxy = proxy.clone();
     let guest = instance.guest();
     let proxy_args = platform.proxy().browser_arguments();
@@ -83,7 +97,14 @@ pub fn create(
     platform::install_network(&webview, platform)?;
 
     let core = webview.webview();
+    if let Err(error) = crate::context_menu::install(&core) {
+        eprintln!("Не удалось настроить контекстное меню сайта: {error}");
+    }
     let nav_proxy = proxy.clone();
+    let network = Rc::new(Cell::new(NetworkPage::default()));
+    let navigation_network = network.clone();
+    let content_network = network.clone();
+    let completion_network = network.clone();
     let completion_proxy = proxy.clone();
     let history_proxy = proxy.clone();
     let source_proxy = proxy.clone();
@@ -98,15 +119,29 @@ pub fn create(
                 let Some(args) = args else { return Ok(()) };
                 let mut uri = Default::default();
                 args.Uri(&mut uri)?;
-                if !navigation_allowed(&take_pwstr(uri), guest) {
+                let url = take_pwstr(uri);
+                if !navigation_allowed(&url, guest) {
                     args.SetCancel(true)?;
                     let _ = nav_proxy.send_event(HostEvent::NavigationBlocked);
                     return Ok(());
                 }
                 let mut id = 0;
                 args.NavigationId(&mut id)?;
+                navigation_network.update(|page| page.begin(id, is_music_page(&url)));
                 generation.store(id, Ordering::Release);
                 let _ = nav_proxy.send_event(HostEvent::NavigationStarted(id));
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        core.add_ContentLoading(
+            &ContentLoadingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut id = 0;
+                let mut error_page = Default::default();
+                args.NavigationId(&mut id)?;
+                args.IsErrorPage(&mut error_page)?;
+                content_network.update(|page| page.content(id, error_page.as_bool()));
                 Ok(())
             })),
             &mut token,
@@ -120,6 +155,8 @@ pub fn create(
                 args.NavigationId(&mut id)?;
                 args.IsSuccess(&mut success)?;
                 args.WebErrorStatus(&mut error)?;
+                completion_network
+                    .update(|page| page.complete(id, success.as_bool(), is_network_error(error)));
                 let _ = completion_proxy.send_event(HostEvent::NavigationFinished {
                     id,
                     success: success.as_bool(),
@@ -186,7 +223,82 @@ pub fn create(
         )?;
     }
     install_shortcuts(&webview, proxy.clone(), false)?;
-    Ok(webview)
+    Ok(SiteView { webview, network })
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct NetworkPage {
+    navigation: u64,
+    music: bool,
+    error_document: bool,
+    network_failure: bool,
+    completed_music: bool,
+    // A previous music document can have written state even if the current one is an error page.
+    had_music_document: bool,
+}
+
+impl NetworkPage {
+    fn begin(self, navigation: u64, music: bool) -> Self {
+        Self {
+            navigation,
+            music,
+            had_music_document: self.had_music_document,
+            ..Self::default()
+        }
+    }
+
+    fn content(mut self, navigation: u64, error_document: bool) -> Self {
+        if self.navigation == navigation && self.music {
+            self.error_document = error_document;
+            self.had_music_document |= !error_document;
+        }
+        self
+    }
+
+    fn complete(mut self, navigation: u64, success: bool, network_error: bool) -> Self {
+        if self.navigation == navigation && self.music {
+            self.had_music_document |= success;
+            self.network_failure = !success && network_error;
+            self.completed_music = success;
+        }
+        self
+    }
+
+    pub fn session_seen(mut self) -> Self {
+        self.had_music_document = true;
+        self
+    }
+
+    pub fn can_repair_proxy(self, navigation: u64) -> bool {
+        navigation != 0
+            && self.navigation == navigation
+            && self.music
+            && self.error_document
+            && self.network_failure
+            && !self.had_music_document
+    }
+
+    pub fn music_loaded(self, navigation: u64) -> bool {
+        navigation != 0
+            && self.navigation == navigation
+            && self.music
+            && self.completed_music
+            && !self.error_document
+    }
+}
+
+fn is_network_error(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> bool {
+    matches!(
+        error,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
+            | COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
+            | COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT
+            | COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED
+    )
 }
 
 fn soundcloud_url(raw: &str) -> Option<Url> {
@@ -414,6 +526,15 @@ pub fn install_panel_shortcuts(
     install_shortcuts(webview, proxy, true)
 }
 
+// Some(false) reports the shortcut without taking the key away from the document.
+fn accelerator_handled(action: Shortcut, local_panel: bool) -> Option<bool> {
+    match action {
+        Shortcut::ClosePanel => (!local_panel).then_some(false),
+        Shortcut::Panel(_) | Shortcut::Incognito | Shortcut::Zoom(_) => Some(true),
+        _ => (!local_panel).then_some(true),
+    }
+}
+
 fn install_shortcuts(
     webview: &WebView,
     proxy: EventLoopProxy<HostEvent>,
@@ -436,24 +557,24 @@ fn install_shortcuts(
                 let mut status = Default::default();
                 args.VirtualKey(&mut key)?;
                 args.PhysicalKeyStatus(&mut status)?;
-                if let Some(action) =
-                    shortcut(key, status.IsMenuKeyDown.as_bool(), modifiers_pressed())
+                if let Some((action, handled)) =
+                    shortcut(key, status.IsMenuKeyDown.as_bool(), modifiers_pressed()).and_then(
+                        |action| {
+                            accelerator_handled(action, local_panel)
+                                .map(|handled| (action, handled))
+                        },
+                    )
                 {
-                    if (action == Shortcut::ClosePanel && !local_panel)
-                        || (local_panel
-                            && !matches!(
-                                action,
-                                Shortcut::ClosePanel
-                                    | Shortcut::Panel(_)
-                                    | Shortcut::Incognito
-                                    | Shortcut::Zoom(_)
-                            ))
-                    {
-                        return Ok(());
+                    if handled {
+                        args.SetHandled(true)?;
                     }
-                    args.SetHandled(true)?;
                     if !status.WasKeyDown.as_bool() {
-                        let _ = proxy.send_event(HostEvent::Shortcut(action));
+                        let event = if handled {
+                            HostEvent::Shortcut(action)
+                        } else {
+                            HostEvent::CancelPanelOpening
+                        };
+                        let _ = proxy.send_event(event);
                     }
                 }
                 Ok(())
@@ -502,6 +623,7 @@ pub enum Control {
     RefreshMarks,
     Like,
     Resume,
+    PreShutdown,
     Sync,
 }
 
@@ -522,6 +644,7 @@ pub fn control(
         Control::RefreshMarks => "refreshMarks",
         Control::Like => "like",
         Control::Resume => "resume",
+        Control::PreShutdown => "preShutdown",
         Control::Sync => "sync",
     };
     let nonce = serde_json::to_string(crate::transport::nonce())?;
@@ -574,6 +697,61 @@ fn move_history(webview: &WebView, back: bool) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_recovery_requires_current_network_error_document() {
+        let starting = NetworkPage::default().begin(10, true);
+        assert!(!starting.complete(10, false, true).can_repair_proxy(10));
+        assert!(!starting.content(10, true).can_repair_proxy(10));
+        let error_document = starting.content(10, true);
+        assert!(!error_document
+            .complete(10, false, false)
+            .can_repair_proxy(10));
+        let offline = error_document.complete(10, false, true);
+        assert!(offline.can_repair_proxy(10));
+        assert!(!offline.can_repair_proxy(9));
+        assert!(!offline.music_loaded(10));
+        let next = offline.begin(11, true);
+        assert!(!next
+            .content(10, true)
+            .complete(10, false, true)
+            .can_repair_proxy(11));
+        assert!(!offline
+            .begin(12, false)
+            .content(12, true)
+            .complete(12, false, true)
+            .can_repair_proxy(12));
+    }
+
+    #[test]
+    fn any_prior_music_document_requires_the_regular_save_path() {
+        let entered = NetworkPage::default().begin(10, true);
+        let loaded = entered.content(10, false).complete(10, true, false);
+        assert!(loaded.music_loaded(10));
+        assert!(!loaded.music_loaded(11));
+        for previous in [entered.content(10, false), loaded, entered.session_seen()] {
+            assert!(!previous
+                .begin(11, true)
+                .content(11, true)
+                .complete(11, false, true)
+                .can_repair_proxy(11));
+        }
+    }
+
+    #[test]
+    fn panel_owns_escape_and_ctrl_f_when_it_has_focus() {
+        assert_eq!(
+            accelerator_handled(Shortcut::ClosePanel, false),
+            Some(false)
+        );
+        assert_eq!(accelerator_handled(Shortcut::ClosePanel, true), None);
+        let search = shortcut(VK_F.into(), false, (true, false, false)).unwrap();
+        assert_eq!(accelerator_handled(search, true), None);
+        assert_eq!(
+            accelerator_handled(Shortcut::Panel(panel::Kind::Settings), true),
+            Some(true),
+        );
+    }
 
     #[test]
     fn renderer_retries_only_the_same_music_document_and_stops_after_two() {

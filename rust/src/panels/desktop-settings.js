@@ -56,6 +56,9 @@ function scDesktopSettings(session, label) {
             waiting.delete(name);
             if (session.active()) {
                 if (name === 'presence') paintPresence();
+                else if (active?.tab === 'advanced' && (name === 'platform' || name === 'desktop')) {
+                    paintAdvancedSection(active.target.querySelector('[data-advanced-section="' + name + '"]'), name);
+                }
                 else paint();
             }
         }
@@ -379,10 +382,11 @@ function scDesktopSettings(session, label) {
         exclusions.append(artists.row, genres.row);
         const save = control(words('Сохранить оформление', 'Save appearance'), 'volna-save-discord', async button => {
             const changes = Object.entries({ ...boxes, discordHiddenArtists: artists.input, discordHiddenGenres: genres.input })
-                .filter(([key, input]) => input.value !== prefs[key]);
-            for (const [key, input] of changes) {
+                .map(([key, input]) => [key, input.value])
+                .filter(([key, value]) => value !== data.desktop[key]);
+            for (const [key, value] of changes) {
                 if (!session.active()) return;
-                const next = await perform(button, 'desktop:set', [key, input.value], cacheDesktop);
+                const next = await perform(button, 'desktop:set', [key, value], cacheDesktop);
                 if (next === false) return;
             }
             if (session.active()) {
@@ -698,16 +702,20 @@ function scDesktopSettings(session, label) {
     }
 
     function backups(target, prefs) {
-        const explanation = words('Копия сохраняет историю прослушиваний и отметки волны. Из настроек в неё входит только выбор источников в «Моей музыке».',
-            'The backup includes listening history and Wave marks. The only setting it includes is your source selection in My Music.');
-        target.append(hint(explanation));
-        target.append(hint(words('Восстановление создаёт отдельную папку. Чтобы открыть копию в новом профиле, закрой клиент и запусти Backup.ps1 с действием Import.',
-            'Restore creates a separate folder. To open the backup in a new profile, close the client and run Backup.ps1 with the Import action.')));
+        const savedMessage = result => result.settingsIncomplete === true
+            ? words('Копия сохранена без части настроек.', 'Backup saved with some settings missing.')
+            : words('Копия сохранена', 'Backup saved');
+        target.append(hint(words('Копия сохраняет историю, отметки волны, подборки и источники «Моей музыки». В неё входят безопасные настройки окна, сайта, оформления Discord и процента проигрывания для вебхука.',
+            'The backup includes listening history, Wave marks, mixes and My Music sources. It also includes safe window and site settings, Discord appearance and the webhook playback percentage.')));
+        target.append(hint(words('Адреса и пароли прокси и вебхука, включение Discord и вебхука, общий переключатель обновлений и данные входа в копию не входят.',
+            'The backup excludes proxy and webhook addresses and passwords, the Discord and webhook on/off settings, the shared update setting and sign-in data.')));
+        target.append(hint(words('«Восстановить» распаковывает копию в отдельную папку. Чтобы создать отдельный профиль из копии, закрой клиент и запусти Backup.ps1 с действием Import.',
+            'Restore extracts the backup into a separate folder. To create a separate profile from the backup, close the app and run Backup.ps1 with the Import action.')));
         const actions = scPanelNode('div', 'controls');
         target.append(actions);
         actions.append(control(words('Сохранить копию', 'Save backup'), 'volna-save-backup', button =>
             perform(button, 'desktop:backup', [], result => {
-                updateNotice(words('Копия сохранена', 'Backup saved'));
+                updateNotice(savedMessage(result));
                 data.backupSaved = result;
                 selectedBackup = null;
                 prefs.backupLastAt = Date.now();
@@ -721,7 +729,7 @@ function scDesktopSettings(session, label) {
                     selectedBackup = opening ? result : null;
                     data.backupSaved = null;
                     updateNotice(opening ? words('Копия проверена и добавлена в список', 'Backup verified and added to the list') :
-                        words('Копия сохранена', 'Backup saved'));
+                        savedMessage(result));
                     void read('backups', 'desktop:backups', [], true);
                 }));
             actions.append(fileAction(false, words('Сохранить как…', 'Save as…'), 'export-file'),
@@ -766,6 +774,19 @@ function scDesktopSettings(session, label) {
         preview.scrollIntoView?.({ block: 'nearest' });
     }
 
+    function paintAdvancedSection(target, name) {
+        if (!target) return;
+        target.replaceChildren();
+        const prefs = ensure(target, name);
+        if (!prefs) return;
+        if (name === 'platform') proxy(target, prefs);
+        else {
+            desktopToggle(target, prefs, 'trackParserEnabled', label('Разбирать названия треков'),
+                { help: label('Отделяет артиста от названия, когда оба в одной строке') });
+            webhook(target, prefs);
+        }
+    }
+
     function paint() {
         if (!active || !session.active()) return;
         const { tab, target } = active;
@@ -776,7 +797,11 @@ function scDesktopSettings(session, label) {
         message.setAttribute('role', 'status');
         message.hidden = !showNotice;
         target.append(message);
-        if (tab === 'account' || tab === 'general' || tab === 'soundcloud' || tab === 'advanced') {
+        if (tab === 'proxyRecovery') {
+            const prefs = ensure(target, 'platform');
+            if (prefs) proxy(target, prefs);
+        }
+        if (tab === 'account' || tab === 'general' || tab === 'soundcloud') {
             const system = ensure(target, 'platform');
             if (system) {
                 if (tab === 'account') accounts(target, system);
@@ -785,22 +810,22 @@ function scDesktopSettings(session, label) {
                     platformToggle(target, system, 'navigationControlsEnabled', label('Кнопки навигации в шапке'));
                 }
                 if (tab === 'soundcloud') platformToggle(target, system, 'adBlocker', label('Блокировать рекламу'));
-                if (tab === 'advanced') proxy(target, system);
             }
         }
-        if (tab === 'discord' || tab === 'backup' || tab === 'advanced') {
+        if (tab === 'discord' || tab === 'backup') {
             const prefs = ensure(target, 'desktop');
             if (prefs) {
                 if (tab === 'discord') discord(target, prefs);
                 if (tab === 'backup') backups(target, prefs);
-                if (tab === 'advanced') {
-                    desktopToggle(target, prefs, 'trackParserEnabled', label('Разбирать названия треков'),
-                        { help: label('Отделяет артиста от названия, когда оба в одной строке') });
-                    webhook(target, prefs);
-                }
             }
         }
         if (tab === 'advanced') {
+            for (const name of ['platform', 'desktop']) {
+                const section = scPanelNode('div');
+                section.dataset.advancedSection = name;
+                target.append(section);
+                paintAdvancedSection(section, name);
+            }
             diagnostics(target);
             updates(target);
         }

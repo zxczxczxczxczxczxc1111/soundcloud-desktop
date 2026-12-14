@@ -56,6 +56,45 @@ function createMaintenance({ directory, legacyDirectory, workerPath, library, di
 
     let active = null;
     let closed = false;
+    let siteSettings = {};
+    let durableSiteSettings = siteSettings;
+    let settingWrite;
+    let retry;
+    let retries = 0;
+
+    function flushSiteSettings() {
+        if (settingWrite || siteSettings === durableSiteSettings) return settingWrite;
+        const writing = siteSettings;
+        settingWrite = Promise.resolve().then(() => tools.persistSite(writing)).then(() => {
+            durableSiteSettings = writing;
+            retries = 0;
+        }, () => {
+            if (writing === siteSettings) retries++;
+        }).finally(() => {
+            settingWrite = undefined;
+            if (!closed && siteSettings !== durableSiteSettings && retries < 3) {
+                retry = setTimeout(() => { retry = undefined; void flushSiteSettings(); }, retries * 200);
+                retry.unref();
+            } else if (retries >= 3) console.warn('backup-settings-write-failed');
+        });
+        return settingWrite;
+    }
+
+    function recordSiteSettings(input) {
+        if (closed || qa) return false;
+        const values = tools.cleanSite(input);
+        const entries = Object.entries(values);
+        if (!entries.length) return false;
+        if (entries.some(([key, value]) => siteSettings[key] !== value)) {
+            siteSettings = { ...siteSettings, ...values };
+            retries = 0;
+            clearTimeout(retry);
+            retry = undefined;
+            void flushSiteSettings();
+        }
+        return true;
+    }
+
     function serialized(action) {
         if (active || closed) return Promise.resolve(fail('busy'));
         const work = Promise.resolve().then(action);
@@ -67,9 +106,8 @@ function createMaintenance({ directory, legacyDirectory, workerPath, library, di
         return serialized(async () => {
             const home = folder(directory, 'Backups', true);
             if (!home) return fail('no-access');
-            const music = tools.currentMusic();
+            const { music, values, incomplete } = tools.currentSettings(siteSettings);
             if (music.status === 'invalid') return fail('invalid-music-settings');
-            const values = music.setting ? { myMusic: music.setting } : {};
             const stage = fs.mkdtempSync(join(home, '.pending-'));
             const name = backupName();
             const target = join(home, name);
@@ -94,9 +132,13 @@ function createMaintenance({ directory, legacyDirectory, workerPath, library, di
                     }
                 }
                 diagnostics.record('backup.saved', { auto, backupMs: Date.now() - started, backupKiB: outcome.size / 1024 });
-                if (destination) return tools.exportCopy(join(target, 'music.scbackup'), destination);
+                const warning = incomplete ? { settingsIncomplete: true } : {};
+                if (destination) {
+                    const exported = await tools.exportCopy(join(target, 'music.scbackup'), destination);
+                    return exported.ok ? { ...exported, ...warning } : exported;
+                }
                 return { ok: true, path: relative(directory, join(target, 'music.scbackup')), size: outcome.size,
-                    accounts: outcome.accounts, plays: outcome.plays, musicPreferences: music.status };
+                    accounts: outcome.accounts, plays: outcome.plays, musicPreferences: music.status, ...warning };
             } finally {
                 if (!completed && same(dirname(stage), home) && isOrdinary(stage, 'isDirectory'))
                     fs.rmSync(stage, { recursive: true, force: false });
@@ -237,11 +279,14 @@ function createMaintenance({ directory, legacyDirectory, workerPath, library, di
     }, 60000);
     timer.unref();
     return {
-        save, exportFile, openFile, backups, restore, report, saveRecap, seenRecap, recapPending, tick,
+        save, exportFile, openFile, backups, restore, report, saveRecap, seenRecap, recapPending, tick, recordSiteSettings,
         async close() {
             closed = true;
             clearInterval(timer);
+            clearTimeout(retry);
             await active?.catch(() => undefined);
+            await settingWrite;
+            await flushSiteSettings();
         },
     };
 }

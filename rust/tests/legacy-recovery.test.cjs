@@ -8,7 +8,7 @@ const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { dirname, join, resolve } = require('node:path');
 const test = require('node:test');
-const { importProfile, recoverLegacyImport } = require('../worker/activate.cjs');
+const { activeAccount, importProfile, recoverLegacyImport } = require('../worker/activate.cjs');
 
 const scratch = fs.realpathSync.native(tmpdir());
 const modulePath = resolve(__dirname, '../worker/activate.cjs');
@@ -42,11 +42,11 @@ function fixture(t) {
     return { root, home, intent, registry, read, run, finish: () => recoverLegacyImport({ root, name }), failRestore };
 }
 
-function stopChild(f, phase) {
+function stopChild(f, phase, recover = false) {
     const program = `
 const fs = require('node:fs');
 const path = require('node:path');
-const [file, root, phase, name, settings] = process.argv.slice(1);
+const [file, root, phase, name, settings, recover] = process.argv.slice(1);
 const platform = JSON.parse(settings);
 const restore = (${restore});
 const move = fs.renameSync;
@@ -71,9 +71,11 @@ fs.linkSync = (from, to) => {
     if (path.basename(to) === 'PlatformV1.json' && phase === 'after-publish') stop();
     return value;
 };
-require(file).importProfile({ root, name, restore, legacy: true }).then(value => fs.writeSync(1, JSON.stringify(value)));
+const activate = require(file);
+if (recover === 'true') fs.writeSync(1, JSON.stringify(activate.recoverLegacyImport({ root, name })));
+else activate.importProfile({ root, name, restore, legacy: true }).then(value => fs.writeSync(1, JSON.stringify(value)));
 `;
-    const child = spawnSync(process.execPath, ['-e', program, modulePath, f.root, phase, name, JSON.stringify(platform)],
+    const child = spawnSync(process.execPath, ['-e', program, modulePath, f.root, phase, name, JSON.stringify(platform), String(recover)],
         { windowsHide: true, encoding: 'utf8', timeout: 10000 });
     assert.equal(child.error, undefined);
     assert.equal(child.stdout, 'stopped:' + phase, child.stderr);
@@ -93,11 +95,17 @@ for (const phase of ['before-target', 'before-move', 'after-move', 'after-publis
         assert.equal(record.original, null);
         assert.deepEqual(record.settings, platform);
         assert.equal(Object.keys(record).includes('proxy'), false);
+        if (phase === 'after-publish') {
+            assert.equal(fs.statSync(f.registry).nlink, 2);
+            assert.equal(activeAccount(f.root), null);
+        }
         const result = phase === 'after-move' ? await f.run(f.failRestore) : f.finish();
         assert.equal(result.ok, true, JSON.stringify(result));
         assert.equal(result.id, record.id);
         assert.equal(result.existing, phase === 'after-publish');
         assert.equal(result.active, true);
+        assert.equal(fs.statSync(f.registry).nlink, 1);
+        assert.equal(activeAccount(f.root), record.id);
         assert.equal(f.read(f.registry).active, record.id);
         const account = f.read(f.registry).accounts.find(entry => entry.id === record.id);
         assert.deepEqual({ ...account.settings, proxy: undefined }, { ...platform, proxy: undefined });
@@ -110,6 +118,36 @@ for (const phase of ['before-target', 'before-move', 'after-move', 'after-publis
         assert.equal((await f.run(f.failRestore)).existing, true);
     });
 }
+
+test('восстановление без прежнего temp переживает повторную остановку после публикации', t => {
+    const f = fixture(t);
+    const { record } = stopChild(f, 'after-move');
+    fs.unlinkSync(join(f.root, record.configTemp));
+    const resumed = stopChild(f, 'after-publish', true);
+    assert.notEqual(resumed.record.configTemp, record.configTemp);
+    assert.equal(resumed.record.published, record.published);
+    assert.equal(fs.statSync(f.registry).nlink, 2);
+    assert.equal(activeAccount(f.root), null);
+    assert.equal(f.finish().ok, true);
+    assert.equal(fs.statSync(f.registry).nlink, 1);
+    assert.equal(activeAccount(f.root), record.id);
+    assert.equal(fs.existsSync(join(f.root, resumed.record.configTemp)), false);
+});
+
+test('копия с теми же байтами не заменяет подтверждённую вторую ссылку из журнала', t => {
+    const f = fixture(t);
+    const { record } = stopChild(f, 'after-publish');
+    const expected = join(f.root, record.configTemp);
+    const actual = join(f.root, 'unrelated-platform.tmp');
+    fs.renameSync(expected, actual);
+    fs.copyFileSync(actual, expected);
+
+    assert.deepEqual(f.finish(), { ok: false, reason: 'platform-config' });
+    assert.equal(fs.existsSync(f.intent), true);
+    assert.equal(fs.existsSync(actual), true);
+    assert.equal(fs.existsSync(expected), true);
+    assert.equal(fs.statSync(f.registry).nlink, 2);
+});
 
 test('остановка до записи намерения не занимает слот и оставляет временные файлы в покое', async t => {
     const f = fixture(t);
