@@ -452,7 +452,7 @@ for (const phase of ['missing', 'before-open', 'after-read']) {
     });
 }
 
-for (const phase of ['before-link', 'after-link']) {
+for (const phase of ['before-link', 'after-link', 'changed-registry']) {
     test('первый обычный Import завершает регистрацию после остановки: ' + phase, async (t) => {
         const { tool, root, wave, localAppData } = fixture(t);
         await seed(wave);
@@ -489,7 +489,21 @@ require(file).createBackup({ localAppData, legacyDirectory }).run('import', arch
         const record = JSON.parse(fs.readFileSync(marker, 'utf8'));
         const temp = join(profile, record.configTemp);
         const installed = join(profile, 'Accounts', record.id, 'StorageV1', 'wave');
-        assert.equal(fs.existsSync(registry), phase === 'after-link');
+        assert.equal(fs.existsSync(registry), phase !== 'before-link');
+        if (phase === 'changed-registry') {
+            const config = JSON.parse(fs.readFileSync(registry, 'utf8'));
+            config.active = record.id;
+            const replacement = join(profile, 'settings-update.tmp');
+            fs.writeFileSync(replacement, JSON.stringify(config));
+            fs.renameSync(replacement, registry);
+            const next = await tool.run('save');
+            assert.equal(next.ok, true, JSON.stringify(next));
+            assert.equal(fs.existsSync(join(dirname(installed), next.path)), true);
+            assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8')).active, record.id);
+            assert.equal(fs.existsSync(marker), true);
+            assert.equal(fs.existsSync(temp), true);
+            return;
+        }
         if (phase === 'after-link') {
             assert.equal(fs.statSync(registry).nlink, 2);
             const displaced = join(profile, 'unrelated-platform.tmp');

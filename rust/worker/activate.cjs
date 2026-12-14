@@ -502,14 +502,21 @@ function recoverBackupRegistry(root) {
     } catch { return false; }
 }
 
+function readBackupConfig(root) {
+    const recovered = recoverBackupRegistry(root);
+    const registry = readConfig(join(root, registryName));
+    // Устаревший журнал не мешает использовать уже действующий реестр с одной ссылкой.
+    return recovered || registry?.bytes ? registry : null;
+}
+
 async function importProfile({ root, name, restore, legacy = false }) {
     if (!validName(name)) return fail('invalid-profile-name');
     if (legacy) {
         const recovered = recoverLegacyImport({ root, name });
         if (recovered) return recovered;
-    } else if (!recoverBackupRegistry(root)) return fail('platform-config');
+    }
     const path = join(root, registryName);
-    const original = readConfig(path);
+    const original = legacy ? readConfig(path) : readBackupConfig(root);
     if (!original) return fail('platform-config');
     const { accounts } = original.config;
     if (legacy) {
@@ -659,6 +666,6 @@ async function importProfile({ root, name, restore, legacy = false }) {
     }
 }
 
-const activeAccount = (root) => recoverBackupRegistry(root) ? readConfig(join(root, registryName))?.config.active ?? null : null;
+const activeAccount = (root) => readBackupConfig(root)?.config.active ?? null;
 
 module.exports = { activeAccount, backupPlatformSettings, importProfile, recoverLegacyImport, validName };
