@@ -144,6 +144,7 @@ enum RunExit {
 
 fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
     let update_until = Instant::now() + update::STARTUP_WINDOW;
+    let site_profile = profile::site_webview_path(&config.profile)?;
     windowing::isolate_taskbar(config.instance, config.installed.is_some())?;
     let mut event_loop = EventLoopBuilder::<HostEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -169,7 +170,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
         config.instance.taskbar_mode(),
         dwm_trace,
     )?;
-    let mut context = WebContext::new(Some(config.profile.clone()));
+    let mut context = WebContext::new(Some(site_profile));
     let webview = browser::create(
         &window,
         &mut context,

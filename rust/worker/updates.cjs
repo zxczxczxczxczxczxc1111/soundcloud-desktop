@@ -27,7 +27,7 @@ function createUpdates({ directory, legacyDirectory, qa = false, fetchRelease = 
     }
 
     const service = new UpdateService({
-        version: process.env.SC_DESKTOP_VERSION || '0.17.0', mode: 'portable', language: () => language,
+        version: process.env.SC_DESKTOP_VERSION || '0.17.1', mode: 'portable', language: () => language,
         store: { get: () => !qa && (enabled || !!manual) },
         notify() {}, onState() {},
         onStatus(next) { status = next.key; },

@@ -28,7 +28,7 @@ test('проверка переносимого клиента не выдаёт
     t.after(() => app.close());
     const initial = await app.run('get');
     assert.equal(initial.enabled, false);
-    assert.equal(initial.version, '0.17.0');
+    assert.equal(initial.version, require('../../package.json').version);
     assert.equal(calls, 0);
     const page = RELEASES_URL.replace('latest', 'tag/v1.0.0');
     response = { tag_name: 'v1.0.0', html_url: page, assets: [{ name: 'SoundCloud-Setup.exe' }] };
