@@ -33,9 +33,14 @@ jobs:
           Write-Output "Зерно порядка тестов: $seed"
           npx --yes pnpm@12.15.0 exec vitest run --sequence.shuffle --sequence.seed=$seed
       - run: npx --yes pnpm@12.15.0 test:electron
+      # В профиле Windows TEMP может содержать имя 8.3. Сначала проверяем перенос с этим путём.
+      - name: Перенос с системным путём TEMP
+        run: cargo +stable-x86_64-pc-windows-msvc test --manifest-path rust/Cargo.toml --locked --offline --target x86_64-pc-windows-msvc --no-default-features platform::legacy::tests
       - run: npx --yes pnpm@12.15.0 run rust:check
         env:
           CARGO_NET_OFFLINE: 'true'
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
       - run: node scripts/rust-windows.cjs package (Join-Path $env:RUNNER_TEMP 'soundcloud-portable-check')
       - name: Проверка тестового установщика без запуска
         run: |

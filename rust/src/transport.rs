@@ -1379,6 +1379,25 @@ fn spawn_worker(storage: &Path) -> io::Result<(Child, Job)> {
 }
 
 #[cfg(not(feature = "qa"))]
+pub(crate) fn configure_legacy_page(
+    command: &mut Command,
+    guard: Option<&crate::platform::legacy::SourceGuard>,
+) {
+    use crate::platform::legacy::SourceGuard;
+
+    if let Some(temp) = guard.and_then(SourceGuard::page_temp) {
+        command
+            .arg("--with-page")
+            .env("TEMP", temp)
+            .env("TMP", temp);
+    } else if guard.is_some_and(SourceGuard::page_missing) {
+        command.arg("--no-page");
+    } else {
+        command.arg("--skip-page");
+    }
+}
+
+#[cfg(not(feature = "qa"))]
 pub fn import_legacy(
     package: &std::path::Path,
     source: Option<(&std::path::Path, &crate::platform::legacy::SourceGuard)>,
@@ -1390,16 +1409,14 @@ pub fn import_legacy(
     }
     let job = Job::new()?;
     let node = runtime::select(package)?;
-    let mut child = Command::new(&node.path)
+    let mut process = Command::new(&node.path);
+    process
         .arg("--no-warnings")
         .arg(&script)
         .arg(source.map_or_else(|| std::path::Path::new("--recover"), |(path, _)| path))
-        .arg(root)
-        .arg(match source {
-            Some((_, guard)) if guard.page_available() => "--with-page",
-            Some((_, guard)) if guard.page_missing() => "--no-page",
-            _ => "--skip-page",
-        })
+        .arg(root);
+    configure_legacy_page(&mut process, source.map(|(_, guard)| guard));
+    let mut child = process
         .current_dir(package)
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH")

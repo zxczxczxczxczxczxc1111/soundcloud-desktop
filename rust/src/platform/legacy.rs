@@ -3,7 +3,7 @@ use std::{
     io,
     mem::size_of,
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
@@ -16,7 +16,7 @@ use windows_sys::Win32::{
         ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
-        GetDriveTypeW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        GetDriveTypeW, GetFileInformationByHandle, GetLongPathNameW, BY_HANDLE_FILE_INFORMATION,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE,
@@ -379,13 +379,13 @@ fn level_snapshot(source: &Path) -> Result<LevelSnapshot> {
 #[must_use = "Keep the guard alive until the source has been copied"]
 pub struct SourceGuard {
     _handles: Vec<File>,
-    page_available: bool,
+    page_temp: Option<PathBuf>,
     page_missing: bool,
 }
 
 impl SourceGuard {
-    pub fn page_available(&self) -> bool {
-        self.page_available
+    pub fn page_temp(&self) -> Option<&Path> {
+        self.page_temp.as_deref()
     }
 
     pub fn page_missing(&self) -> bool {
@@ -409,7 +409,53 @@ fn node_temp_path() -> Option<PathBuf> {
     })
 }
 
-fn lock_page(source: &Path, temporary: Option<&Path>) -> Result<Option<Vec<File>>> {
+fn temporary_directory(path: &Path) -> Result<PathBuf> {
+    let text = path.to_str().ok_or(UNSAFE)?;
+    let [letter, b':', b'\\' | b'/', ..] = text.as_bytes() else {
+        return Err(UNSAFE);
+    };
+    if !letter.is_ascii_alphabetic() {
+        return Err(UNSAFE);
+    }
+    let parts = text[3..].strip_suffix(['\\', '/']).unwrap_or(&text[3..]);
+    if parts
+        .split(['\\', '/'])
+        .any(|name| name.is_empty() || !ordinary_component(name))
+    {
+        return Err(UNSAFE);
+    }
+    if let Ok(directory) = local_directory(path) {
+        return directory.exists.then_some(directory.path).ok_or(UNSAFE);
+    }
+
+    let mut original = PathBuf::from(format!("{}:\\", char::from(letter.to_ascii_uppercase())));
+    check_volume(&original)?;
+    for name in parts.split(['\\', '/']) {
+        original.push(name);
+        if !metadata(&original)?.is_some_and(|info| info.is_dir() && ordinary(&info)) {
+            return Err(UNSAFE);
+        }
+    }
+    // Expand aliases only after checking the original path for reparse points.
+    let wide: Vec<_> = original.as_os_str().encode_wide().chain([0]).collect();
+    let capacity = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if !(1..=32768).contains(&capacity) {
+        return Err(UNSAFE);
+    }
+    let mut buffer = vec![0; capacity as usize];
+    let length = unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), capacity) };
+    if length == 0 || length >= capacity {
+        return Err(UNSAFE);
+    }
+    let expanded = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
+    let directory = local_directory(&expanded)?;
+    if !directory.exists || canonical_dos(&original)? != directory.path {
+        return Err(UNSAFE);
+    }
+    Ok(directory.path)
+}
+
+fn lock_page(source: &Path, temporary: Option<&Path>) -> Result<Option<(PathBuf, Vec<File>)>> {
     let page = level_snapshot(source)?;
     if page.directories.len() < 2 {
         return Ok(None);
@@ -421,11 +467,11 @@ fn lock_page(source: &Path, temporary: Option<&Path>) -> Result<Option<Vec<File>
     {
         return Err(UNSAFE);
     }
-    let temp = local_directory(temporary.ok_or(UNSAFE)?)?;
-    if !temp.exists || contains_path(source, &temp.path) {
+    let temp = temporary_directory(temporary.ok_or(UNSAFE)?)?;
+    if contains_path(source, &temp) {
         return Err(UNSAFE);
     }
-    let mut handles = vec![lock_directory(&temp.path)?];
+    let mut handles = vec![lock_directory(&temp)?];
     for (path, expected) in &page.directories {
         let handle = lock_directory(path)?;
         if level_stamp(&handle, true)? != *expected {
@@ -443,7 +489,7 @@ fn lock_page(source: &Path, temporary: Option<&Path>) -> Result<Option<Vec<File>
     if level_snapshot(source)? != page {
         return Err(BUSY);
     }
-    Ok(Some(handles))
+    Ok(Some((temp, handles)))
 }
 
 fn hold_checked(
@@ -470,19 +516,21 @@ fn hold_checked(
     for path in &before.files {
         handles.push(lock_file(path)?);
     }
-    let page = lock_page(&source, temporary);
-    let page_missing = matches!(page, Ok(None));
-    let page_available = matches!(page, Ok(Some(_)));
-    if let Ok(Some(page)) = page {
-        handles.extend(page);
-    }
+    let (page_temp, page_missing) = match lock_page(&source, temporary) {
+        Ok(Some((temp, page))) => {
+            handles.extend(page);
+            (Some(temp), false)
+        }
+        Ok(None) => (None, true),
+        Err(_) => (None, false),
+    };
     // Detect a process starting or a new candidate appearing while the handles were acquired.
     if running()? || inventory(&source)? != before {
         return Err(BUSY);
     }
     Ok(SourceGuard {
         _handles: handles,
-        page_available,
+        page_temp,
         page_missing,
     })
 }
@@ -595,8 +643,9 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let root =
-                std::env::temp_dir().join(format!("volna-legacy-{}-{time}", std::process::id()));
+            let root = canonical_dos(&std::env::temp_dir())
+                .unwrap()
+                .join(format!("volna-legacy-{}-{time}", std::process::id()));
             let profile = root.join("RustProfile");
             let package = root.join("package");
             let portable = package.join("soundcloud-desktop-data");
@@ -791,6 +840,96 @@ mod tests {
     }
 
     #[test]
+    fn expands_a_real_short_name_without_accepting_it_for_source_paths() {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let Some(program_files) = std::env::var_os("ProgramFiles").map(PathBuf::from) else {
+            return;
+        };
+        let long = canonical_dos(&program_files).unwrap();
+        let wide: Vec<_> = long.as_os_str().encode_wide().chain([0]).collect();
+        let mut buffer = vec![0; 32768];
+        let length = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), 32768) };
+        if length == 0 || length >= 32768 {
+            return;
+        }
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
+        if !contains_path(&short, &long) {
+            assert!(local_directory(&short).is_err());
+            assert_eq!(temporary_directory(&short), Ok(long));
+        }
+    }
+
+    #[test]
+    fn rejects_nonordinary_temp_paths_and_redirected_components() {
+        let fixture = Fixture::new();
+        let temp = fixture.temporary();
+        assert_eq!(temporary_directory(&temp), Ok(temp.clone()));
+        for path in [
+            PathBuf::from(r"C:Temp"),
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"\\test.invalid\volume\temp"),
+            PathBuf::from(format!("\\\\?\\{}", temp.display())),
+            fixture.root.join(".\\Temp"),
+            temp.join("..\\Temp"),
+            temp.join("missing"),
+        ] {
+            assert_eq!(temporary_directory(&path), Err(UNSAFE), "{path:?}");
+        }
+
+        let alias = fixture.root.join("outside");
+        let child = temp.join("Child");
+        fs::create_dir(&child).unwrap();
+        assert!(std::process::Command::new("node")
+            .args([
+                "-e",
+                "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')"
+            ])
+            .arg(&temp)
+            .arg(&alias)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(temporary_directory(&alias), Err(UNSAFE));
+        assert_eq!(temporary_directory(&alias.join("Child")), Err(UNSAFE));
+        fs::remove_dir(alias).unwrap();
+        fs::remove_dir(child).unwrap();
+    }
+
+    fn check_page_launch(guard: Option<&SourceGuard>, flag: &str, temp: Option<&Path>) {
+        let mut command = std::process::Command::new("fixture-not-executed");
+        crate::transport::configure_legacy_page(&mut command, guard);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [flag]);
+        let env: Vec<_> = command.get_envs().collect();
+        if let Some(temp) = temp {
+            assert_eq!(env.len(), 2);
+            for name in ["TEMP", "TMP"] {
+                assert!(env
+                    .iter()
+                    .any(|(key, value)| { *key == name && *value == Some(temp.as_os_str()) }));
+            }
+        } else {
+            assert!(env.is_empty());
+        }
+    }
+
+    #[test]
+    fn passes_the_verified_environment_temp_to_the_page_import() {
+        let input = node_temp_path().expect("Windows temp directory");
+        let expected = canonical_dos(&input).unwrap();
+        let fixture = Fixture::new();
+        fixture.data();
+        let db = fixture.installed.join("Local Storage").join("leveldb");
+        fs::create_dir_all(&db).unwrap();
+        fs::write(db.join("CURRENT"), b"MANIFEST-000002\n").unwrap();
+        fs::write(db.join("MANIFEST-000002"), b"fixture").unwrap();
+
+        let guard = hold_checked(&fixture.installed, || Ok(false), Some(&input)).unwrap();
+        assert_eq!(guard.page_temp(), Some(expected.as_path()));
+        check_page_launch(Some(&guard), "--with-page", Some(&expected));
+    }
+
+    #[test]
     fn leveldb_absence_busy_and_success_do_not_affect_wave_guard() {
         let fixture = Fixture::new();
         let (preferences, _) = fixture.data();
@@ -798,7 +937,9 @@ mod tests {
         let hold = || hold_checked(&fixture.installed, || Ok(false), Some(&temp)).unwrap();
         let missing = hold();
         assert!(missing.page_missing());
-        assert!(!missing.page_available());
+        assert_eq!(missing.page_temp(), None);
+        check_page_launch(Some(&missing), "--no-page", None);
+        check_page_launch(None, "--skip-page", None);
         drop(missing);
 
         let db = fixture.installed.join("Local Storage").join("leveldb");
@@ -815,16 +956,18 @@ mod tests {
             .unwrap();
         let writer = OpenOptions::new().write(true).open(&manifest).unwrap();
         let busy = hold();
-        assert!(!busy.page_available());
+        assert_eq!(busy.page_temp(), None);
         assert!(!busy.page_missing());
+        check_page_launch(Some(&busy), "--skip-page", None);
         assert!(OpenOptions::new().write(true).open(&preferences).is_err());
         assert!(OpenOptions::new().write(true).open(&current).is_ok());
         drop(busy);
         drop(writer);
 
         let ready = hold();
-        assert!(ready.page_available());
+        assert_eq!(ready.page_temp(), Some(temp.as_path()));
         assert!(!ready.page_missing());
+        check_page_launch(Some(&ready), "--with-page", Some(&temp));
         assert_eq!(fs::read(&current).unwrap(), b"MANIFEST-000002\n");
         assert!(OpenOptions::new().write(true).open(&manifest).is_err());
         assert!(fs::remove_file(&current).is_err());
@@ -854,7 +997,7 @@ mod tests {
             .unwrap()
             .success());
         let guard = hold_checked(&fixture.installed, || Ok(false), Some(&temp)).unwrap();
-        assert!(!guard.page_available());
+        assert_eq!(guard.page_temp(), None);
         assert!(!guard.page_missing());
         assert!(OpenOptions::new().write(true).open(preferences).is_err());
         drop(guard);
