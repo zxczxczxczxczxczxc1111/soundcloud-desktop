@@ -13,6 +13,8 @@ vi.mock('@xhayper/discord-rpc', () => ({
     Client: class {
         isConnected = false;
         disconnected?: () => void;
+        opened?: () => void;
+        transport = { isOpen: false, on: (_event: string, listener: () => void) => { this.opened = listener; } };
         user = { setActivity: mocks.setActivity, clearActivity: mocks.clearActivity };
         constructor() {
             mocks.clients.push(this);
@@ -20,9 +22,12 @@ vi.mock('@xhayper/discord-rpc', () => ({
         async login() {
             await mocks.login();
             this.isConnected = true;
+            this.transport.isOpen = true;
+            this.opened?.();
         }
         async destroy() {
             this.isConnected = false;
+            this.transport.isOpen = false;
             await mocks.destroy();
         }
         on(_event: string, listener: () => void) {
@@ -54,6 +59,7 @@ beforeEach(() => {
     mocks.clients.length = 0;
     mocks.login.mockResolvedValue(undefined);
     mocks.setActivity.mockResolvedValue(undefined);
+    mocks.clearActivity.mockResolvedValue(undefined);
     mocks.destroy.mockResolvedValue(undefined);
     enabled = true;
     githubEnabled = true;
@@ -140,8 +146,12 @@ describe('Discord presence', () => {
         service.clearActivity();
         connected();
         await pending;
+        await vi.advanceTimersByTimeAsync(0);
         expect(mocks.setActivity).not.toHaveBeenCalled();
-        expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+        expect(mocks.clearActivity).not.toHaveBeenCalled();
+        expect(mocks.destroy).toHaveBeenCalledTimes(2);
+        expect(mocks.clients[0].isConnected).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
     });
     it('отключённая интеграция не подключается к Discord', async () => {
         enabled = false;
@@ -213,6 +223,82 @@ it('на паузе убирает статус', async () => {
     await service.updatePresence({ ...track, isPlaying: false });
     expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
     expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+});
+
+it('пауза в 2:16 сразу очищает карточку 2:35, даже если обычное обновление уже отложено', async () => {
+    const playing = { ...track, elapsed: '2:16', duration: '2:35' };
+    await service.updatePresence(playing);
+    await service.updatePresence({ ...playing, title: 'Updated' });
+    await service.updatePresence({ ...playing, isPlaying: false });
+    expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+});
+
+it('метаданные непосредственно перед паузой не оставляют старую карточку даже после 19 секунд', async () => {
+    const playing = { ...track, elapsed: '2:16', duration: '2:35' };
+    const metadata: TrackMeta = { id: 21, url: track.url, genre: 'Ambient', tags: '', plays: 1, likes: 1,
+        artist: track.author, avatar: '', artwork: '', wave: '' };
+    service.updateMeta(metadata);
+    await service.updatePresence(playing);
+    await vi.advanceTimersByTimeAsync(PRESENCE_INTERVAL_MS);
+    service.updateMeta(metadata);
+    await service.updatePresence({ ...playing, isPlaying: false });
+    await vi.advanceTimersByTimeAsync(19000);
+    expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+});
+
+it('пауза очищает сокет до ответа на уже отправленный статус, а поздний ответ не восстанавливает карточку', async () => {
+    let acknowledge!: () => void;
+    mocks.setActivity.mockReturnValueOnce(new Promise<void>(resolve => { acknowledge = resolve; }));
+    const pending = service.updatePresence(track);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+    await service.updatePresence({ ...track, isPlaying: false });
+    expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    acknowledge();
+    await pending;
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.login).toHaveBeenCalledTimes(1);
+});
+
+it('ограничивает время очистки, не повторяет её на паузе и синхронизирует время после возобновления и перемотки', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const playing = { ...track, elapsed: '2:16', duration: '2:35' };
+    await service.updatePresence(playing);
+    mocks.clearActivity.mockReturnValueOnce(new Promise<void>(() => {}));
+    const paused = service.updatePresence({ ...playing, isPlaying: false });
+    for (let index = 0; index < 20; index++) void service.updatePresence({ ...playing, isPlaying: false });
+    expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.destroy).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    await paused;
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    expect(mocks.login).toHaveBeenCalledTimes(1);
+
+    await service.updatePresence(playing);
+    const restartedAt = Date.now();
+    await vi.advanceTimersByTimeAsync(PRESENCE_INTERVAL_MS - 1000 - 1);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(2);
+    expect(mocks.setActivity).toHaveBeenLastCalledWith(expect.objectContaining({
+        startTimestamp: restartedAt - 136000, endTimestamp: restartedAt + 19000,
+    }));
+    const soughtAt = Date.now();
+    await service.updatePresence({ ...playing, elapsed: '0:40' });
+    await vi.advanceTimersByTimeAsync(PRESENCE_INTERVAL_MS);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(3);
+    expect(mocks.setActivity).toHaveBeenLastCalledWith(expect.objectContaining({
+        startTimestamp: soughtAt - 40000, endTimestamp: soughtAt + 115000,
+    }));
+    expect(mocks.login).toHaveBeenCalledTimes(2);
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
 });
 
 it('заголовок остаётся SoundCloud, когда в строке статуса выбрано название приложения', async () => {

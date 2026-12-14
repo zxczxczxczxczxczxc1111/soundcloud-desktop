@@ -186,7 +186,6 @@ function createIntegrations({ directory, load, qa, fetcher = globalThis.fetch, n
     let meta = null;
     let account = null;
     let presence;
-    let presenceUrl = '';
     function rpc() {
         if (presence) return presence;
         const store = { get: setting };
@@ -200,37 +199,20 @@ function createIntegrations({ directory, load, qa, fetcher = globalThis.fetch, n
     }
     const webhook = createWebhook({ setting, normalizeTrackInfo, fetcher, now, diagnostics });
 
-    function discardPresence() {
-        const old = presence;
-        presence = null;
-        presenceUrl = '';
-        void old?.dispose();
-    }
-
     function updateDiscord() {
-        if (!track || !setting('discordRichPresence') || setting('discordIncognito')) {
-            discardPresence();
-            return;
-        }
-        if (setting('discordHiddenGenres') && !meta) {
+        if (!track || !setting('discordRichPresence') || setting('discordIncognito') ||
+            (setting('discordHiddenGenres') && !meta)) {
             presence?.clearActivity();
-            presenceUrl = '';
             return;
         }
-        const client = rpc();
-        if (presenceUrl !== track.url) {
-            client.clearActivity();
-            presenceUrl = track.url;
-        }
-        if (meta) client.updateMeta(meta);
-        void client.updatePresence(track);
+        if (track.isPlaying || presence) void rpc().updatePresence(track, meta);
     }
 
     function playback(user, input, details) {
         if (user !== account) {
             account = user;
             webhook.clear();
-            discardPresence();
+            presence?.clearActivity();
         }
         const cleaned = validateTrackInfo(input);
         const url = cleaned ? publicUrl(cleaned.url, 'track') : '';

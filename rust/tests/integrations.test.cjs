@@ -14,7 +14,7 @@ const { stage } = require('../tools/worker-package.cjs');
 
 const scratch = fs.realpathSync(tmpdir());
 const desktop = resolve(__dirname, '../..');
-const legacyDirectory = join(desktop, 'tsc');
+const legacyDirectory = process.env.VOLNA_LEGACY_DIR || join(desktop, 'tsc');
 const load = (file) => require(join(legacyDirectory, file));
 const user = 77123;
 const track = { title: 'Neon - Light', author: 'Label', artwork: 'https://i1.sndcdn.com/art.jpg',
@@ -173,6 +173,7 @@ test('старое формирование карточки Discord работ�
     const original = require.cache[rpc];
     class FakeClient {
         isConnected = false;
+        transport = { on() {} };
         user = { setActivity: async (value) => sent.push(value), clearActivity: async () => undefined };
         on() { return this; }
         async login() { this.isConnected = true; }
@@ -207,6 +208,7 @@ test('старое формирование карточки Discord работ�
     }
     await request('desktop:incognito');
     assert.equal((await request('desktop:presence')).hidden, 'incognito');
+    await waitForTimers();
     assert.ok(disconnected > 0);
     await request('desktop:playback', [null, null], user + 1);
     assert.equal((await request('desktop:presence')).track, null);
@@ -214,6 +216,80 @@ test('старое формирование карточки Discord работ�
     await request('desktop:playback', [{ ...track, url: track.url + '?secret=hidden' }, meta], user + 1);
     await waitForTimers();
     assert.equal(sent.length, 1);
+});
+
+test('пауза с метаданными очищает реальный формат IPC и закрывает только прежнее соединение', async (t) => {
+    const rpc = require.resolve('@xhayper/discord-rpc', { paths: [desktop] });
+    const original = require.cache[rpc];
+    const library = require(rpc);
+    const frames = [];
+    const connections = [];
+    const closed = [];
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    class LocalIpc extends library.IPC.IPCTransport {
+        async connect() {
+            connections.push(this);
+            this.socket = { readyState: 'open', write: (packet) => {
+                assert.equal(packet.readUInt32LE(0), library.IPC.IPC_OPCODE.FRAME);
+                assert.equal(packet.readUInt32LE(4), packet.length - 8);
+                const frame = JSON.parse(packet.subarray(8).toString('utf8'));
+                frames.push({ connection: this, frame });
+                // Первый статус остаётся без ответа, как при зависшем обработчике Discord.
+                if (frames.length !== 1) queueMicrotask(() => this.emit('message', {
+                    cmd: 'SET_ACTIVITY', nonce: frame.nonce, data: null, evt: undefined,
+                }));
+            } };
+            this.isConnected = true;
+            this.emit('open');
+            this.emit('message', { cmd: 'DISPATCH', evt: 'READY', nonce: null,
+                data: { user: { id: '1', username: 'fixture' } } });
+        }
+        async close() {
+            this.socket = undefined;
+            this.isConnected = false;
+            closed.push(this);
+            this.emit('close');
+        }
+    }
+    class FixtureDiscord extends library.Client {
+        constructor(options) { super({ ...options, transport: { type: LocalIpc } }); }
+    }
+    require.cache[rpc] = { id: rpc, filename: rpc, loaded: true, exports: { ...library, Client: FixtureDiscord } };
+    t.after(() => {
+        if (original) require.cache[rpc] = original;
+        else delete require.cache[rpc];
+        delete require.cache[require.resolve(join(legacyDirectory, 'services/presenceService.js'))];
+    });
+    const { request } = fixture(t, { qa: false });
+    await request('desktop:set', ['discordRichPresence', true]);
+    const playing = { ...track, elapsed: '2:16', duration: '2:35' };
+    await request('desktop:playback', [playing, meta]);
+    await waitForTimers();
+    assert.equal(frames[0].frame.args.activity.timestamps.end, clock + 19000);
+
+    await request('desktop:playback', [{ ...playing, isPlaying: false }, meta]);
+    await waitForTimers();
+    assert.equal(frames.length, 2);
+    assert.deepEqual(frames[1].frame.args, { pid: process.pid });
+    assert.equal(frames[1].connection, frames[0].connection);
+    assert.deepEqual(closed, [connections[0]]);
+    for (let n = 0; n < 5; n++) await request('desktop:playback', [{ ...playing, isPlaying: false }, meta]);
+    assert.equal(connections.length, 1);
+    assert.equal(frames.length, 2);
+
+    clock += 6000;
+    await request('desktop:playback', [playing, meta]);
+    await waitForTimers();
+    assert.equal(frames[2].frame.args.activity.timestamps.end, clock + 19000);
+    clock += 6000;
+    const next = { ...track, url: 'https://soundcloud.com/label/next', title: 'Next track' };
+    await request('desktop:playback', [next, { ...meta, url: next.url }]);
+    await waitForTimers();
+    assert.equal(frames[3].frame.args.activity.details, 'Next track');
+    assert.equal(frames[3].connection, frames[2].connection);
+    assert.equal(connections.length, 2);
+    assert.deepEqual(closed, [connections[0]]);
 });
 
 test('простой отмечается старым AwayTracker, диагностика и резервные копии получают только локальные данные', async (t) => {
