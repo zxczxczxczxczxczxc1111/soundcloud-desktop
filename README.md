@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zxczxczxczxczxczxc1111/soundcloud-desktop/releases/download/v0.17.2/soundcloud-desktop-0.17.2-setup-x64.exe"><img src="assets/readme/download.svg" width="248" height="48" alt="Скачать для Windows"></a><br>
-  <sub>Windows 10 и 11 x64 · <a href="https://github.com/zxczxczxczxczxczxc1111/soundcloud-desktop/releases/latest">Версия 0.17.2</a> · <a href="https://github.com/zxczxczxczxczxczxc1111/soundcloud-desktop/releases/latest/download/SHA256SUMS">SHA-256</a></sub>
+  <a href="https://github.com/zxczxczxczxczxczxc1111/soundcloud-desktop/releases/download/v0.17.3/soundcloud-desktop-0.17.3-setup-x64.exe"><img src="assets/readme/download.svg" width="248" height="48" alt="Скачать для Windows"></a><br>
+  <sub>Windows 10 и 11 x64 · <a href="https://github.com/zxczxczxczxczxczxc1111/soundcloud-desktop/releases/latest">Версия 0.17.3</a> · <a href="https://github.com/zxczxczxczxczxczxc1111/soundcloud-desktop/releases/latest/download/SHA256SUMS">SHA-256</a></sub>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 ## Установка
 
-Запустите `soundcloud-desktop-0.17.2-setup-x64.exe` и войдите в SoundCloud. Если установщик попросит WebView2, скачайте [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) для x64 и повторите установку клиента.
+Запустите `soundcloud-desktop-0.17.3-setup-x64.exe` и войдите в SoundCloud. Если установщик попросит WebView2, скачайте [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) для x64 и повторите установку клиента.
 
 ### Переход с 0.16.2
 
