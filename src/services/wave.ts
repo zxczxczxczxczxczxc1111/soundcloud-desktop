@@ -200,13 +200,19 @@ interface WaveConfig {
     quiet: QuietOptions;
 }
 
-export function installWave(config: WaveConfig, createPlayback: typeof installPlaybackPage, createRecovery: typeof installPlaybackRecovery): void {
+interface WaveWindowVisibility {
+    hidden(): boolean;
+    subscribe(listener: () => void): () => void;
+}
+
+export function installWave(config: WaveConfig, createPlayback: typeof installPlaybackPage, createRecovery: typeof installPlaybackRecovery, windowVisibility?: WaveWindowVisibility): void {
     const host = window as unknown as WaveWindow & Record<string, unknown>;
     host.__disposeWave?.();
     const T: WaveTexts = config.texts[host.__scSiteTranslation?.language === 'ru' ? 'ru' : 'en'];
     const BATCH = 10;
     const REFILL_AT = 4;
     const STORE_KEY = 'scDesktopWave';
+    const windowHidden = (): boolean => document.hidden || windowVisibility?.hidden() === true;
 
     interface Cursor { query: Record<string, string | number> | null; done: boolean }
 
@@ -217,7 +223,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
     // Свет блока (Ф3): сколько мс пятна уже проплыли (растёт только пока играет) и время прошлого шага; палитра по адресу
     // обложки, пустая, пока считается
     let glowTime = 0;
-    let glowAt = 0;
+    let glowAt: number | undefined;
     const glowPalettes = new Map<string, string[]>();
     // Свет у чёрно-белой обложки и без обложки: оранжевый SoundCloud, как сыгранная часть формы волны, и его соседи
     const GLOW_FALLBACK = ['#ff5500', '#e0301e', '#ff9a52'];
@@ -640,6 +646,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         state: () => state,
         active: () => active,
         disposed: () => disposed,
+        windowHidden,
         player: () => player,
         seed: () => seed,
         seedRequest: () => seedRequest,
@@ -3658,7 +3665,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         '.scw-glow.idle{opacity:.55}',
         '.scw-glow.off{opacity:0}',
         '.scw-glow>i{position:absolute;top:-45%;width:62%;height:190%;border-radius:50%;mix-blend-mode:screen;will-change:transform;animation:20s ease-in-out infinite alternate;animation-delay:var(--scw-glow-t,0s)}',
-        '.scw-glow.idle>i{animation-play-state:paused}',
+        '.scw-glow.idle>i,#sc-wave.scw-window-hidden .scw-glow>i{animation-play-state:paused}',
         '.scw-glow>i:nth-child(1){left:46%;background:radial-gradient(closest-side,color-mix(in srgb,var(--scw-c1) 70%,transparent),color-mix(in srgb,var(--scw-c1) 30%,transparent) 50%,transparent);animation-name:scw-drift-a;animation-duration:17s}',
         '.scw-glow>i:nth-child(2){left:20%;background:radial-gradient(closest-side,color-mix(in srgb,var(--scw-c2) 60%,transparent),color-mix(in srgb,var(--scw-c2) 25%,transparent) 50%,transparent);animation-name:scw-drift-b;animation-duration:23s}',
         '.scw-glow>i:nth-child(3){left:60%;background:radial-gradient(closest-side,color-mix(in srgb,var(--scw-c3) 55%,transparent),color-mix(in srgb,var(--scw-c3) 24%,transparent) 50%,transparent);animation-name:scw-drift-c;animation-duration:29s}',
@@ -4391,7 +4398,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
     function glowTick(): void {
         const now = performance.now();
         const playing = active && !!player?.isPlaying();
-        if (playing && glowAt) glowTime += now - glowAt;
+        if (playing && glowAt !== undefined) glowTime += now - glowAt;
         glowAt = now;
         const glow = section?.querySelector<HTMLElement>('.scw-glow');
         if (glow && glow.classList.contains('idle') === playing) {
@@ -4481,8 +4488,9 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
     }
     // Форма как на SoundCloud: столбики 2 px через 1 px, снизу отражение, сыгранное оранжевым
     function paint(): void {
+        if (windowHidden()) return;
         const canvas = section?.querySelector<HTMLCanvasElement>('canvas.scw-wf');
-        if (!canvas || !isVisible() || document.hidden) return;
+        if (!canvas || !isVisible()) return;
         const ratio = window.devicePixelRatio || 1;
         const width = canvas.clientWidth;
         const height = canvas.clientHeight;
@@ -4954,6 +4962,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         if (!section) {
             section = el('section', '');
             section.id = 'sc-wave';
+            section.classList.toggle('scw-window-hidden', windowHidden());
             section.addEventListener('click', onClick);
             section.addEventListener('input', onInput);
             section.addEventListener('keydown', onKey);
@@ -4988,7 +4997,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
     let frame = 0;
     let paintFrame = 0;
     const repaint = (): void => {
-        if (disposed || document.hidden || paintFrame) return;
+        if (disposed || windowHidden() || paintFrame) return;
         paintFrame = requestAnimationFrame(() => { paintFrame = 0; paint(); });
     };
     const onResize = (): void => { menuSection.closeMenu(); repaint(); };
@@ -5007,6 +5016,34 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
     let tickTimer: ReturnType<typeof setInterval> | undefined;
     let paintTimer: ReturnType<typeof setInterval> | undefined;
     let glowTimer: ReturnType<typeof setInterval> | undefined;
+    function startVisuals(): void {
+        if (disposed || windowHidden() || tickTimer === undefined || paintTimer !== undefined) return;
+        glowTick();
+        paintTimer = setInterval(() => {
+            if (!windowHidden() && currentCandidate() && player?.isPlaying()) paint();
+        }, 250);
+        glowTimer = setInterval(() => { if (!windowHidden()) glowTick(); }, 250);
+    }
+    function stopVisuals(): void {
+        if (paintTimer !== undefined) clearInterval(paintTimer);
+        if (glowTimer !== undefined) clearInterval(glowTimer);
+        paintTimer = glowTimer = undefined;
+        if (paintFrame) cancelAnimationFrame(paintFrame);
+        paintFrame = 0;
+        // Запоминаем положение пятен между последним шагом и остановкой анимации.
+        if (glowAt !== undefined && !glowShown.idle) glowTime += performance.now() - glowAt;
+        glowAt = undefined;
+    }
+    function onVisibility(): void {
+        const hidden = windowHidden();
+        section?.classList.toggle('scw-window-hidden', hidden);
+        if (hidden) stopVisuals();
+        else {
+            startVisuals();
+            repaint();
+            onShown();
+        }
+    }
     let attempts = 0;
     let attachTimer: ReturnType<typeof setTimeout> | undefined;
     function attach(): void {
@@ -5021,10 +5058,7 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
                     console.error('Волна: слежение за плеером', error);
                 }
             }, 1000);
-            paintTimer = setInterval(() => {
-                if (currentCandidate() && player?.isPlaying()) paint();
-            }, 250);
-            glowTimer = setInterval(glowTick, 250);
+            startVisuals();
             state = 'loading';
             void queueControls.ready().catch((error: unknown) => console.warn('Сессия пока не восстановлена', error)).finally(() => {
                 if (disposed) return;
@@ -5080,9 +5114,9 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         window.removeEventListener('blur', menuSection.closeMenu);
         window.removeEventListener('resize', onResize);
         window.removeEventListener('popstate', onPop);
-        document.removeEventListener('visibilitychange', repaint);
-        document.removeEventListener('visibilitychange', onShown);
-        cancelAnimationFrame(paintFrame);
+        document.removeEventListener('visibilitychange', onVisibility);
+        unsubscribeWindowVisibility?.();
+        stopVisuals();
         menuSection.closeMenu();
         if (toastTimer !== undefined) clearTimeout(toastTimer);
         toastBox.remove();
@@ -5091,8 +5125,6 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
         if (attachTimer !== undefined) clearTimeout(attachTimer);
         clearTimeout(siteCheck);
         if (tickTimer !== undefined) clearInterval(tickTimer);
-        if (paintTimer !== undefined) clearInterval(paintTimer);
-        if (glowTimer !== undefined) clearInterval(glowTimer);
         if (journalTimer !== undefined) clearTimeout(journalTimer);
         flushJournal();
         finishPlay('stop');
@@ -5150,8 +5182,8 @@ export function installWave(config: WaveConfig, createPlayback: typeof installPl
     window.addEventListener('blur', menuSection.closeMenu);
     window.addEventListener('resize', onResize);
     window.addEventListener('popstate', onPop);
-    document.addEventListener('visibilitychange', repaint);
-    document.addEventListener('visibilitychange', onShown);
+    document.addEventListener('visibilitychange', onVisibility);
+    const unsubscribeWindowVisibility = windowVisibility?.subscribe(onVisibility);
     observer.observe(document.documentElement, { childList: true, subtree: true, attributeFilter: ['data-sc-home'] });
     state = 'loading';
     menuSection.watchFrames();

@@ -20,7 +20,7 @@ function installFixture(input) {
         ...input, ...window.volnaFixtureDefaults,
     };
     const date = new Date(2026, 11, day, hour);
-    const at = date.getTime() - Date.now();
+    let at = date.getTime() - Date.now();
     const RealDate = Date;
     window.Date = class FixtureDate extends RealDate {
         constructor(...args) { super(...(args.length ? args : [FixtureDate.now()])); }
@@ -41,6 +41,7 @@ function installFixture(input) {
     }));
     const calls = [], held = new Map(), reads = [];
     const fixture = window.fixture = { calls, tracks, changed: 0, history: [], reads, waveImport, holdIdentity };
+    fixture.advanceHours = hours => { at += hours * 3600000; };
     fixture.setAccount = (id, name) => {
         fixture.account = id ? { id, permalink: name, username: 'Fixture listener ' + id } : null;
         const nav = document.getElementById('fixture-auth');
@@ -100,7 +101,9 @@ function installFixture(input) {
                 active: true, mode: 'similar', paused: false, fallback: true,
             } : null,
         })[channel] ?? null;
-        queueMicrotask(() => reply(value));
+        if (channel === 'soundcloud:wave-shelf:load' && fixture.holdShelf) {
+            fixture.releaseShelf = () => reply(value);
+        } else queueMicrotask(() => reply(value));
     };
     fixture.resolveImport = (user, value, ok) => {
         const finish = held.get(user);
@@ -196,9 +199,22 @@ function fixtureHtml(source, config) {
 <script>(()=>{const VOLNA_QA=true,SC_NONCE='test'; const SC_PLAYER_LANG=${JSON.stringify(config.lang)};
 function scBindLibraryMode(mode){window.fixture.mode=mode}
 function scLibraryModeChanged(){window.fixture.changed++}
+let fixtureWindowHidden = false;
+const fixtureVisibilityListeners = new Set();
+const scIsWindowHidden = () => fixtureWindowHidden;
+function scSubscribeWindowHidden(listener) {
+    fixtureVisibilityListeners.add(listener);
+    return () => fixtureVisibilityListeners.delete(listener);
+}
+function scSetWindowHidden(value) {
+    if (fixtureWindowHidden === value) return;
+    fixtureWindowHidden = value;
+    for (const listener of fixtureVisibilityListeners) listener();
+}
 ${resume}
 ${escapeScript(source)}
 window.fixture.setLanguage = value => scChangeSetting('siteLanguage', value);
+window.fixture.setWindowHidden = value => scControl('windowHidden', value);
 window.fixture.matchesOwner = scMatchesOwner;
 window.fixture.queryHistory = (id, play, argument, queueAction) =>
     scControl('historyQuery', { user: 77, session: 11, id, play, argument, queueAction });
@@ -333,6 +349,63 @@ test('новая локальная подборка использует язы
     const cached = JSON.parse(window.localStorage.getItem('scDesktopWaveMoment'));
     assert.equal(cached.card.labels.length, 2);
     assert.ok(window.fixture.calls.some(call => call.channel === 'soundcloud:wave-shelf:save'));
+});
+
+test('служебное пробуждение оставляет графику и обе подборки в покое до показа окна', async t => {
+    const window = setup(t, { lang: 'en', cache: true, hour: 13 });
+    const { document, fixture } = window;
+    const wave = await until(() => document.getElementById('sc-wave'));
+    await until(() => wave.querySelector('.scw-shelf .scw-card[data-kind="moment"]'));
+    const shelfLoads = () => fixture.calls.filter(call => call.channel === 'soundcloud:wave-shelf:load').length;
+    const moment = () => JSON.parse(window.localStorage.getItem('scDesktopWaveMoment'));
+    const loads = shelfLoads();
+    const slot = moment().slot;
+    const setInterval = window.setInterval;
+    const intervals = [];
+    window.setInterval = (callback, delay, ...args) => {
+        intervals.push(delay);
+        return setInterval.call(window, callback, delay, ...args);
+    };
+    let hidden = false;
+    Object.defineProperties(document, {
+        hidden: { get: () => hidden },
+        visibilityState: { get: () => hidden ? 'hidden' : 'visible' },
+    });
+    const browserVisibility = value => {
+        hidden = value;
+        document.dispatchEvent(new window.Event('visibilitychange'));
+    };
+
+    assert.equal(fixture.setWindowHidden(true), true);
+    browserVisibility(true);
+    fixture.advanceHours(6);
+    browserVisibility(false);
+    wave.querySelector('[data-mode="fresh"]').click();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(moment().slot, slot);
+    assert.equal(shelfLoads(), loads);
+    assert.equal(wave.classList.contains('scw-window-hidden'), true);
+    assert.equal(intervals.includes(250), false);
+
+    assert.equal(fixture.setWindowHidden(false), true);
+    assert.equal(wave.classList.contains('scw-window-hidden'), false);
+    assert.equal(intervals.filter(delay => delay === 250).length, 2);
+    await until(() => moment().slot !== slot);
+
+    const previousDay = moment().day;
+    fixture.setWindowHidden(true);
+    browserVisibility(true);
+    fixture.advanceHours(6);
+    browserVisibility(false);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(shelfLoads(), loads);
+    fixture.holdShelf = true;
+    fixture.setWindowHidden(false);
+    await until(() => shelfLoads() === loads + 1);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(moment().day, previousDay);
+    fixture.releaseShelf();
+    await until(() => moment().day !== previousDay);
 });
 
 test('переключатель режима доступен только для играющей «Моей музыки», в том числе вне главной', async t => {

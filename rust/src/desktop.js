@@ -111,8 +111,31 @@ function scShortLink(link) {
     return true;
 }
 
+const scSensitivePlayback = '.auth-modal:not([hidden]),input[type=password]:focus';
+const scAdPlayback = '.m-ad, .m-ads, .m-advertisement, .playingAd, [data-ad-state="playing"]';
+
+function scPlaybackWake(signal) {
+    if (scSend && SC_NONCE && scAllowed() && !document.querySelector(scSensitivePlayback)) {
+        scSend(scStringify({ __proto__: null, nonce: SC_NONCE, desktop: 'playbackWake', signal }));
+    }
+}
+
+function scCommandPlayback(command) {
+    const bar = document.querySelector('.playControls');
+    const safeBar = bar && !bar.matches(scAdPlayback);
+    const play = safeBar && bar.querySelector('.playControls__play');
+    const wasPlaying = play && play.classList.contains('playing');
+    const accepted = scLegacySite.playback(command);
+    if (accepted && safeBar) {
+        if (command === 'next' || command === 'previous') scPlaybackWake('change');
+        else if (command === 'pause' || (command === 'toggle' && wasPlaying)) scPlaybackWake('pause');
+        else if (command === 'toggle' || (command === 'play' && !wasPlaying)) scPlaybackWake('command');
+    }
+    return accepted;
+}
+
 function scOpen(command) {
-    if (!scAllowed() || document.querySelector('.auth-modal:not([hidden]),input[type=password]:focus')) return false;
+    if (!scAllowed() || document.querySelector(scSensitivePlayback)) return false;
     if (command === 'history' && scSend && navigator.userActivation?.isActive) {
         scSend(scStringify({ __proto__: null, nonce: SC_NONCE, desktop: 'history' }));
         return true;
@@ -124,8 +147,8 @@ function scOpen(command) {
     // В трее нижняя панель скрыта, а команды должны работать с тем же треком.
     if (['toggle', 'prev', 'next'].includes(command)) {
         const bar = document.querySelector('.playControls');
-        if (!bar || bar.matches('.m-ad, .m-ads, .m-advertisement, .playingAd, [data-ad-state="playing"]')) return false;
-        return scLegacySite.playback(command === 'prev' ? 'previous' : command);
+        if (!bar || bar.matches(scAdPlayback)) return false;
+        return scCommandPlayback(command === 'prev' ? 'previous' : command);
     }
     if (command !== 'queue') return false;
     const panel = document.getElementById('volna-player');
@@ -310,7 +333,13 @@ let scLinkSequence = 0;
 async function scOpenLink(path, owner, sequence) {
     const page = location.href;
     const current = () => sequence === scLinkSequence && scOwner === owner && scAllowed();
+    let reported = false;
     for (let attempt = 0; attempt < 30 && current() && location.href === page; attempt++) {
+        if (!reported && document.hidden && await scUser(true) === owner &&
+            current() && location.href === page) {
+            scPlaybackWake('change');
+            reported = true;
+        }
         if (typeof window.__scOpenTrack === 'function' && await scUser(true) === owner &&
             current() && location.href === page && scMatchesOwner(owner)) {
             // Первая проверка идёт до перехода. После загрузки трека прежняя страница уже не подходит.
@@ -329,7 +358,13 @@ window.addEventListener('pointerdown', event => { if (event.isTrusted) scLinkSeq
 window.addEventListener('popstate', () => { scHistoryRouteChanged(); scLinkSequence++; }, true);
 let scLastLike = -Infinity;
 function scControl(command, data) {
-    if (!scAllowed() || document.querySelector('.auth-modal:not([hidden]),input[type=password]:focus')) return false;
+    if (!scAllowed()) return false;
+    if (command === 'windowHidden') {
+        if (typeof data !== 'boolean' || typeof scSetWindowHidden !== 'function') return false;
+        scSetWindowHidden(data);
+        return true;
+    }
+    if (document.querySelector(scSensitivePlayback)) return false;
     switch (command) {
         case 'apply':
             return !!data && scChangeSetting(data.key, data.value);

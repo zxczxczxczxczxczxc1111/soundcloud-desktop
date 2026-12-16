@@ -33,6 +33,7 @@ export interface ShelfCore {
     state(): WaveState;
     active(): boolean;
     disposed(): boolean;
+    windowHidden(): boolean;
     player(): SitePlayer | null;
     seed(): Seed | null;
     /** Номер последнего запуска подборки: запуск, начатый позже, отменяет прежний */
@@ -295,7 +296,7 @@ export function installShelf(core: ShelfCore): ShelfSection {
     interface Moment { user: number; day: string; slot: number; card: ShelfCard | null }
     let moment: Moment | null = null;
     // Что нужно для сборки: аккаунт, слышанное из индекса и игравшее за сутки; приходит вместе со снимком полки
-    let momentInputs: { user: number; heard: HeardTrack[]; today: number[] } | null = null;
+    let momentInputs: { day: string; user: number; heard: HeardTrack[]; today: number[] } | null = null;
     let momentPromise: Promise<void> | null = null;
     let momentFailedAt = 0;
     try {
@@ -352,12 +353,13 @@ export function installShelf(core: ShelfCore): ShelfSection {
         const sub = a && b ? fillText(T.groupAnd, { a, b }) : a ?? '';
         return { kind: 'moment', title: momentName(now), sub, ids: picked.map((track) => track.id), seeds: [], keys: [], art: coversOf(picked), by: [], neighbors: [] };
     }
-    // Карточка текущего отрезка: собирается, когда отрезок сменился и она не играет. Зовётся из отрисовки полки
+    // Карточка текущего отрезка: собирается, когда отрезок сменился и она не играет
     function ensureMoment(): void {
         const inputs = momentInputs;
-        if (!inputs || momentPromise || document.visibilityState === 'hidden') return;
+        if (!inputs || shelfPromise || momentPromise || core.windowHidden() || document.visibilityState === 'hidden') return;
         const now = Date.now();
         const day = localDay(now);
+        if (inputs.day !== day) return;
         const slot = tasteSlot(now);
         if (moment && moment.user === inputs.user && moment.day === day && moment.slot === slot) return;
         const current = core.seed();
@@ -548,8 +550,8 @@ export function installShelf(core: ShelfCore): ShelfSection {
     // soon: страница снова видна, повтор не раньше 30 с от сбоя без долгой паузы
     function ensureShelf(soon = false): void {
         const bridge = host.soundcloudAPI?.waveShelf;
+        if (!bridge || shelfPromise || core.windowHidden() || document.visibilityState === 'hidden') return;
         const day = localDay(Date.now());
-        if (!bridge || shelfPromise || document.visibilityState === 'hidden') return;
         if ((shelf && shelf.day === day && (!shelfRetryAt || Date.now() < shelfRetryAt)) || Date.now() - shelfFailedAt < (soon ? retryDelay(1) : retryDelay(shelfFailures))) return;
         // Полка прошлых суток сменилась: номер карточки у играющей волны больше ни на что не указывает
         // Карточки радара от полки не зависят и остаются как были
@@ -565,7 +567,7 @@ export function installShelf(core: ShelfCore): ShelfSection {
             const id = await ensureUser();
             if (!id) throw new Error('Пользователь не определён');
             const loaded = (await bridge.load(id)) as { snapshot?: unknown; recent?: unknown; today?: unknown; heard?: unknown; playlists?: unknown; fresh?: unknown; love?: unknown } | null;
-            momentInputs = { user: id, heard: asHeard(loaded?.heard), today: Array.isArray(loaded?.today) ? loaded.today.filter(isId).slice(0, 2000) : [] };
+            momentInputs = { day, user: id, heard: asHeard(loaded?.heard), today: Array.isArray(loaded?.today) ? loaded.today.filter(isId).slice(0, 2000) : [] };
             const saved = asShelf(loaded?.snapshot);
             if (saved && saved.day === day && saved.v === SHELF_FORMAT && !shelfRetryAt) {
                 replace(saved);
@@ -867,7 +869,10 @@ export function installShelf(core: ShelfCore): ShelfSection {
     }
     return {
         render: renderShelf,
-        ensure: ensureShelf,
+        ensure(soon) {
+            ensureShelf(soon);
+            if (soon) ensureMoment();
+        },
         failed: () => shelfFailedAt !== 0,
         resetFailures: () => {
             shelfFailedAt = 0;

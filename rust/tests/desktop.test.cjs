@@ -71,14 +71,33 @@ test('закрытие страницы отклоняет незавершён�
     await assert.rejects(pending, /закрыта/);
 });
 
-test('трей передаёт одно действие при скрытой панели, лайк через него не вызывается', () => {
+test('трей передаёт одно действие и сообщает хосту о запуске, смене или паузе в фоне', () => {
     const f = fixture();
     const calls = [];
+    let playing = false, accept = true, ad = false;
+    const play = { classList: { contains: () => playing } };
+    const bar = { matches: () => ad, querySelector: () => play };
     f.ctx.document.hidden = true;
-    f.ctx.document.querySelector = s => s === '.playControls' ? { matches: () => false } : null;
-    f.ctx.scLegacySite = { playback: key => calls.push(key) };
+    f.ctx.document.querySelector = s => s === '.playControls' ? bar : null;
+    f.ctx.scLegacySite = { playback: key => { calls.push(key); return accept; } };
     for (const command of ['toggle', 'prev', 'next', 'like']) f.ctx.__scDesktop.open(command, 'test');
-    assert.deepEqual(calls, ['toggle', 'previous', 'next']);
+    playing = true;
+    // Веб-страница уже считает себя видимой во время запуска из трея.
+    f.ctx.document.hidden = false;
+    f.ctx.__scDesktop.open('toggle', 'test');
+    f.ctx.__scDesktop.open('next', 'test');
+    accept = false;
+    f.ctx.__scDesktop.open('next', 'test');
+    accept = true;
+    ad = true;
+    f.ctx.__scDesktop.open('prev', 'test');
+    ad = false;
+    f.ctx.document.hidden = false;
+    f.ctx.__scDesktop.open('next', 'test');
+    assert.deepEqual(calls, ['toggle', 'previous', 'next', 'toggle', 'next', 'next', 'next']);
+    assert.deepEqual(f.requests, ['command', 'change', 'change', 'pause', 'change', 'change'].map(signal => ({
+        nonce: 'test', desktop: 'playbackWake', signal,
+    })));
 });
 
 test('идентификатор позиции относится к последнему подтверждённому снимку очереди', async () => {
@@ -475,6 +494,50 @@ test('запоздавшая ссылка не меняет очередь по�
     f.handlers.popstate();
     f.ctx.location.pathname = '/artist/song';
     assert(!canPlay());
+});
+
+test('внешняя ссылка будит скрытый сайт до готовности Волны и сохраняет проверку владельца', async () => {
+    const f = fixture();
+    const timers = [];
+    f.ctx.setTimeout = fn => timers.push(fn);
+    f.ctx.VOLNA_QA = false;
+    f.ctx.scPublishState(11);
+    f.ctx.scMatchesOwner = () => false;
+    assert(f.ctx.__scDesktop.control('externalTrack', '/artist/song', 'test'));
+    await turn();
+    const signals = () => f.requests.filter(({ desktop }) => desktop === 'playbackWake');
+    assert.equal(signals().length, 0);
+
+    f.ctx.document.hidden = true;
+    timers.shift()();
+    await turn();
+    assert.deepEqual(signals().map(({ signal }) => signal), ['change']);
+    const calls = [];
+    f.ctx.__scOpenTrack = async path => { calls.push(path); return 'played'; };
+    timers.shift()();
+    await turn();
+    assert.deepEqual(calls, []);
+    f.ctx.scMatchesOwner = id => id === 11;
+    timers.shift()();
+    await turn();
+    assert.deepEqual(calls, ['/artist/song']);
+    assert.equal(signals().length, 1);
+});
+
+test('реальная видимость передаётся только булевым значением с ключом, даже при открытом входе', () => {
+    const f = fixture();
+    const states = [];
+    f.ctx.scSetWindowHidden = hidden => states.push(hidden);
+    f.ctx.document.querySelector = selector => selector.includes('.auth-modal') ? {} : null;
+    const control = (value, nonce = 'test') => f.ctx.__scDesktop.control('windowHidden', value, nonce);
+    assert(!control('false'));
+    assert(!control(true, 'wrong'));
+    assert(control(true));
+    f.ctx.location = new URL('https://soundcloud.com/login');
+    assert(!control(false));
+    f.ctx.location = new URL('https://soundcloud.com/discover');
+    assert(control(false));
+    assert.deepEqual(states, [true, false]);
 });
 
 test('короткая ссылка из поиска требует действия пользователя и передаётся один раз', () => {

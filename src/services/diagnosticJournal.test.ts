@@ -36,6 +36,12 @@ it('задержка цикла пишется превышением над ш�
     expect(metricsDue(299_000, 0, true)).toBe(false);
     expect(metricsDue(300_000, 0, true)).toBe(true);
 });
+it('сохраняет старое поле памяти и отдельный RSS воркера в диагностике', () => {
+    expect(safeFields({ workingSetMiB: 125.5, workerWorkingSetMiB: 22.226, privateMiB: 83.227,
+        processes: 8, windowVisible: false, windowMinimized: true, processName: 'private.exe' }))
+        .toEqual({ workingSetMiB: 125.5, workerWorkingSetMiB: 22.23, privateMiB: 83.23,
+            processes: 8, windowVisible: false, windowMinimized: true });
+});
 it('пустая волна: в журнал попадают только числа по источникам', () => {
     const { root, journal } = create();
     journal.record('wave.empty', { waveSeen: 12, waveArtistTracks: 0, waveMoodTags: 2, title: 'кровью', url: 'https://soundcloud.com/a/b' });

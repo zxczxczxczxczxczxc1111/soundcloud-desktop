@@ -379,7 +379,7 @@ function createServices({ directory, legacyDirectory, workerPath, qa = process.e
         })();
         return closing;
     }
-    return { dispatch, close };
+    return { dispatch, close, recordPerformance: maintenance.recordPerformance };
 }
 
 module.exports = { createServices };

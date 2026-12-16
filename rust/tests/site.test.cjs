@@ -55,7 +55,7 @@ scLegacySite.wave = options => {
 };
 `;
 
-function fixture(t, { profile = '', qa = true, config = {}, waveFailure = false } = {}) {
+function fixture(t, { profile = '', qa = true, config = {}, waveFailure = false, windowVisibility = false } = {}) {
     const dom = new JSDOM(`<!doctype html><html><head></head><body>
         <div class="header__userNav"></div><main></main></body></html>`, {
         runScripts: 'outside-only', url: 'https://soundcloud.com/discover', pretendToBeVisual: true,
@@ -71,6 +71,8 @@ function fixture(t, { profile = '', qa = true, config = {}, waveFailure = false 
     let at = 1000000, timerId = 0, meCalls = 0, profileScans = 0;
     let account = profile ? { id: 11, permalink: profile, username: 'Listener', avatar_url: 'https://i1.sndcdn.com/avatar.jpg', email: 'private' } : null;
     let deferred = false;
+    let deferMe = false;
+    const meReplies = new Map();
     let verifyError;
     const siteTransport = new window.EventTarget();
     const replies = new Map();
@@ -110,11 +112,35 @@ function fixture(t, { profile = '', qa = true, config = {}, waveFailure = false 
     window.testConfig = options;
     window.testEvents = events;
     window.testWaveFail = waveFailure;
+    if (windowVisibility) {
+        const listeners = new Set();
+        let hidden = false;
+        window.scIsWindowHidden = () => hidden;
+        window.scSubscribeWindowHidden = listener => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+        };
+        window.scSetWindowHidden = value => {
+            if (value === hidden) return;
+            hidden = value;
+            for (const listener of listeners) listener();
+        };
+    }
     window.testMe = async endpoint => {
         assert.equal(endpoint, 'me');
         meCalls++;
-        if (verifyError) throw verifyError;
-        return { body: account };
+        const error = verifyError;
+        const result = { body: account };
+        if (deferMe) {
+            return new Promise((resolve, reject) => {
+                meReplies.set(meCalls, () => {
+                    if (error) reject(error);
+                    else resolve(result);
+                });
+            });
+        }
+        if (error) throw error;
+        return result;
     };
     window.testSubscribe = listener => {
         subscriptions.add(listener);
@@ -161,9 +187,19 @@ function fixture(t, { profile = '', qa = true, config = {}, waveFailure = false 
             Object.defineProperty(window.document, 'hidden', { value: hidden, configurable: true });
             window.document.dispatchEvent(new window.Event('visibilitychange'));
         },
+        setWindowHidden(hidden) {
+            assert(window.__scDesktop.control('windowHidden', hidden, 'fixture-nonce'));
+        },
         changeAccount(id, permalink) { account = { id, permalink }; },
         changeProfile(name, id) { showProfile(name); account = name ? { id, permalink: name } : null; },
         failVerification(status) { verifyError = status ? Object.assign(new Error('test'), { status }) : undefined; },
+        deferMe() { deferMe = true; },
+        finishMe(call) {
+            const reply = meReplies.get(call);
+            assert(reply, 'expected pending me request ' + call);
+            meReplies.delete(call);
+            reply();
+        },
         defer() { deferred = true; },
         complete(id) { replies.get(id)({ record: true }); },
         async advance(ms) {
@@ -230,6 +266,10 @@ test('команды Windows используют текущий проигры�
         handlers.get('previoustrack')();
         handlers.get('nexttrack')();
         assert.deepEqual(clicks, ['playControls__play', 'playControls__play playing', 'skipControl__previous', 'skipControl__next']);
+        assert.deepEqual(
+            f.events.map(([, event]) => event).filter(event => event?.desktop === 'playbackWake').map(event => event.signal),
+            ['command', 'pause', 'change', 'change'],
+        );
         f.go('/settings');
         await flush();
         handlers.get('nexttrack')();
@@ -237,16 +277,46 @@ test('команды Windows используют текущий проигры�
     }
 });
 
-test('guest retains native shelves, makes no identity/backend request and receives early translation', async t => {
+test('при скрытии загружающийся трек просит показать страницу, рекламный и поддельный переходы не будят её', t => {
     const f = fixture(t);
-    await flush();
-    assert.equal(await f.user(), 0);
-    await assert.rejects(() => f.api().library.loadSession(11), /Нет доступа/);
-    assert.equal(f.sent.length, 0);
-    assert.equal(f.requests(), 0);
-    assert(f.events.some(([type, count]) => type === 'translation' && count > 100));
-    assert.equal(f.events.filter(([type]) => type === 'wave').length, 0);
-    assert(f.events.filter(([type]) => type === 'frame-css').every(([, css]) => css === ''));
+    const { document, Event } = f.window;
+    const bar = document.createElement('div');
+    bar.className = 'playControls';
+    bar.innerHTML = '<a class="playbackSoundBadge__titleLink" href="/artist/test">Song</a>' +
+        '<button class="playControls__play" aria-busy="true"></button><audio></audio>';
+    document.body.append(bar);
+    f.setHidden(true);
+    bar.querySelector('audio').dispatchEvent(new Event('play'));
+    bar.querySelector('audio').dispatchEvent(new Event('ended'));
+    f.setHidden(false);
+    bar.classList.add('m-ad');
+    f.setHidden(true);
+    assert.deepEqual(
+        f.events.map(([, event]) => event).filter(event => event?.desktop === 'playbackWake').map(event => event.signal),
+        ['loading'],
+    );
+});
+
+test('guest retains native shelves, makes no identity/backend request and receives early translation', async t => {
+    for (const windowVisibility of [false, true]) {
+        const f = fixture(t, { windowVisibility });
+        if (windowVisibility) {
+            f.setWindowHidden(true);
+            f.setHidden(true);
+            f.setHidden(false);
+            f.setHidden(true);
+            f.setWindowHidden(false);
+            f.setHidden(false);
+        }
+        await flush();
+        assert.equal(await f.user(), 0);
+        await assert.rejects(() => f.api().library.loadSession(11), /Нет доступа/);
+        assert.equal(f.sent.length, 0);
+        assert.equal(f.requests(), 0);
+        assert(f.events.some(([type, count]) => type === 'translation' && count > 100));
+        assert.equal(f.events.filter(([type]) => type === 'wave').length, 0);
+        assert(f.events.filter(([type]) => type === 'frame-css').every(([, css]) => css === ''));
+    }
 });
 
 test('прогресс и длинный список не проверяют аккаунт, потеря класса ссылки снимает Волну', async t => {
@@ -442,4 +512,161 @@ test('returning to a visible Wave checks the current account without waiting for
     assert.equal(f.window.document.getElementById('sc-wave'), null);
     await f.advance(1000);
     assert.equal(f.requests(), 2, 'a stale identity must not produce an immediate retry loop');
+});
+
+test('запись после сворачивания ждёт нового подтверждения того же аккаунта', async t => {
+    for (const outcome of ['same', 'other-at-same-url', 'other-profile', 'network-failure', 'pagehide']) {
+        const f = fixture(t, { profile: 'first' });
+        assert.equal(await f.user(), 11);
+        await flush();
+        await f.advance(310000);
+        assert.equal(f.requests(), 1);
+        f.deferMe();
+        const saving = f.api().library.saveCatalog(11, [{ id: 7 }])
+            .then(value => ({ value }), error => ({ error: error.message }));
+        assert.equal(f.requests(), 2);
+
+        f.setHidden(true);
+        if (outcome === 'other-at-same-url') f.changeAccount(22, 'first');
+        if (outcome === 'other-profile') f.changeProfile('second', 22);
+        if (outcome === 'network-failure') f.failVerification(429);
+        f.setHidden(false);
+        assert.equal(f.requests(), 3);
+
+        f.finishMe(2);
+        await flush();
+        assert.equal(f.sent.length, 0, 'старый ответ me не разрешает запись');
+        if (outcome === 'pagehide') {
+            f.window.dispatchEvent(new f.window.PageTransitionEvent('pagehide'));
+        }
+        f.finishMe(3);
+
+        if (outcome === 'same') {
+            assert.equal((await saving).value?.record, true);
+            assert.deepEqual(f.sent.map(({ channel, args }) => [channel, args]), [
+                ['soundcloud:library:saveCatalog', [11, [{ id: 7 }]]],
+            ]);
+        } else {
+            assert.deepEqual(await saving, { error: 'Нет доступа к библиотеке' });
+            assert.equal(f.sent.length, 0);
+            assert.equal(await f.user(), ['network-failure', 'pagehide'].includes(outcome) ? 0 : 22);
+        }
+        assert.equal(f.requests(), 3, 'ожидающие используют уже идущую свежую проверку');
+    }
+});
+
+test('служебный показ страницы и повторное скрытие не отзывают ожидающую запись', async t => {
+    for (const outcome of ['same', 'other-at-same-url', 'other-profile', 'network-failure']) {
+        const f = fixture(t, { profile: 'first', windowVisibility: true });
+        assert.equal(await f.user(), 11);
+        await flush();
+        await f.advance(310000);
+        f.setWindowHidden(true);
+        f.setHidden(true);
+        f.deferMe();
+        if (outcome === 'other-at-same-url') f.changeAccount(22, 'first');
+        if (outcome === 'network-failure') f.failVerification(429);
+        const saving = f.api().library.saveCatalog(11, [{ id: 7 }])
+            .then(value => ({ value }), error => ({ error: error.message }));
+        assert.equal(f.requests(), 2);
+        f.setHidden(false);
+        const wakeRequest = f.requests() === 3;
+        if (outcome === 'other-profile') f.changeProfile('second', 22);
+        f.finishMe(2);
+        if (wakeRequest) await flush();
+        f.setHidden(true);
+        if (wakeRequest) f.finishMe(3);
+
+        if (outcome === 'same') {
+            assert.equal((await saving).value?.record, true);
+            assert.deepEqual(f.sent.map(({ channel, args }) => [channel, args]), [
+                ['soundcloud:library:saveCatalog', [11, [{ id: 7 }]]],
+            ]);
+        } else {
+            assert.deepEqual(await saving, { error: 'Нет доступа к библиотеке' });
+            assert.equal(f.sent.length, 0);
+        }
+        assert.equal(f.requests(), 2, 'служебное пробуждение не начинает лишнюю проверку');
+    }
+});
+
+test('физическое восстановление проверяет владельца даже когда страница уже видима', async t => {
+    for (const outcome of ['same', 'other-at-same-url', 'network-failure']) {
+        for (const freshFirst of [false, true]) {
+            const f = fixture(t, { profile: 'first', windowVisibility: true });
+            assert.equal(await f.user(), 11);
+            await flush();
+            await f.advance(310000);
+            f.setWindowHidden(true);
+            f.setHidden(true);
+            f.deferMe();
+            const saving = f.api().library.saveCatalog(11, [{ id: 7 }])
+                .then(value => ({ value }), error => ({ error: error.message }));
+            f.setHidden(false);
+            assert.equal(f.requests(), 2);
+            if (outcome === 'other-at-same-url') f.changeAccount(22, 'first');
+            if (outcome === 'network-failure') f.failVerification(429);
+            f.setWindowHidden(false);
+            assert.equal(f.requests(), 3);
+            f.finishMe(freshFirst ? 3 : 2);
+            await flush();
+            assert.equal(f.sent.length, 0);
+            f.finishMe(freshFirst ? 2 : 3);
+            if (outcome === 'same') {
+                assert.equal((await saving).value?.record, true);
+                assert.equal(f.sent.length, 1);
+            } else {
+                assert.deepEqual(await saving, { error: 'Нет доступа к библиотеке' });
+                assert.equal(f.sent.length, 0);
+            }
+            assert.equal(f.requests(), 3);
+        }
+    }
+});
+
+test('выход со скрытым окном и видимой страницей сохраняет очередь без лишней проверки аккаунта', async t => {
+    const f = fixture(t, { profile: 'first', windowVisibility: true });
+    assert.equal(await f.user(), 11);
+    await flush();
+    f.window.__scSaveSession = () => f.api().library.saveCatalog(11, [{ id: 7 }]);
+    f.setWindowHidden(true);
+    assert.equal(await f.window.__scDesktop.flush('fixture-nonce', 5), true);
+    assert.equal(f.sent.filter(item => item.channel === 'soundcloud:library:saveCatalog').length, 1);
+    assert.equal(f.requests(), 1);
+});
+
+test('внешняя ссылка проверяет аккаунт в скрытом окне и даёт Волне установиться при пробуждении', async t => {
+    for (const sameOwner of [true, false]) {
+        const f = fixture(t, { profile: 'first', qa: false, waveFailure: true, windowVisibility: true });
+        assert.equal(await f.user(), 11);
+        await flush();
+        assert.equal(f.window.document.getElementById('sc-wave'), null);
+        f.setWindowHidden(true);
+        f.setHidden(true);
+        f.window.testWaveFail = false;
+        await f.advance(31000);
+        f.deferMe();
+        if (!sameOwner) f.changeAccount(22, 'first');
+        const signals = () => f.events.map(([, event]) => event).filter(event => event?.desktop === 'playbackWake');
+        assert(f.window.__scDesktop.control('externalTrack', '/artist/song', 'fixture-nonce'));
+        assert.equal(f.requests(), 2);
+        assert.equal(signals().length, 0);
+        f.finishMe(2);
+        await flush();
+        assert.deepEqual(signals().map(({ signal }) => signal), sameOwner ? ['change'] : []);
+        if (!sameOwner) continue;
+
+        f.setHidden(false);
+        await flush();
+        assert(f.window.document.getElementById('sc-wave'));
+        const tracks = [];
+        f.window.__scOpenTrack = async (path, play, sameAccount) => {
+            if (play && sameAccount()) tracks.push(path);
+            return 'played';
+        };
+        await f.advance(1000);
+        assert.deepEqual(tracks, ['/artist/song']);
+        assert.equal(signals().length, 1);
+        assert.equal(f.requests(), 2);
+    }
 });

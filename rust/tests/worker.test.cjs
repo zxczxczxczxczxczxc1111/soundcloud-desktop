@@ -506,24 +506,54 @@ test('запуск комплектного воркера с путём Rust с
     const rustPath = win32.toNamespacedPath(data);
     assert.ok(rustPath.startsWith('\\\\?\\'));
     const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9lTsQAAAAASUVORK5CYII=';
+    const performance = { cpuPercent: 3.75, privateMiB: 102.5, processes: 8,
+        windowVisible: false, windowMinimized: true, partial: false };
+    const telemetry = { id: 0, user: 0, channel: 'desktop:performance', trusted: true,
+        args: [{ ...performance, workerWorkingSetMiB: 90000, url: 'https://private.test/token' }] };
     const result = run(rustPath, [
         { id: 1, user, channel: 'soundcloud:wave-journal:add', args: [user, [101]] },
         { id: 2, user, channel: 'desktop:backup', args: [], trusted: true },
         { id: 3, user, channel: 'desktop:backups', args: [], trusted: true },
+        telemetry,
+        { ...telemetry, args: [{ partial: true, windowVisible: true, windowMinimized: false }] },
+        { ...telemetry, args: [{ ...performance, cpuPercent: '20' }] },
+        { ...telemetry, args: [{ ...performance, processes: null }] },
         { id: 4, user, channel: 'desktop:diagnostics', args: [], trusted: true },
         { id: 5, user, channel: 'history:recap-save', args: [png, 2026, 49], trusted: true },
+        { ...telemetry, trusted: false },
+        { ...telemetry, id: 6, user },
     ]);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, '');
-    const replies = new Map(result.stdout.trim().split('\n').map((line) => {
-        const reply = JSON.parse(line);
-        assert.equal(reply.ok, true, line);
-        return [reply.id, reply.value];
-    }));
+    const responses = result.stdout.trim().split('\n').map((line) => JSON.parse(line));
+    assert.deepEqual(responses.map(({ id }) => id), [1, 2, 3, 4, 5, 0, 6]);
+    assert.ok(responses.slice(0, 5).every(({ ok }) => ok));
+    assert.deepEqual(responses.slice(5), [
+        { id: 0, ok: false, error: 'invalid-user' },
+        { id: 6, ok: false, error: 'forbidden-channel' },
+    ]);
+    const replies = new Map(responses.map(({ id, value }) => [id, value]));
     assert.equal(replies.get(2).ok, true);
     assert.ok(existsSync(join(data, replies.get(2).path)));
     assert.equal(replies.get(3).length, 1);
     assert.ok(replies.get(4).events.some((event) => event.event === 'backup.saved'));
+    const journal = fs.readFileSync(join(data, 'diagnostics', 'current.log'), 'utf8');
+    assert.doesNotMatch(journal, /private\.test/);
+    for (const events of [replies.get(4).events, journal.trim().split('\n').map((line) => JSON.parse(line))]) {
+        const samples = events.filter(({ event }) => event === 'performance');
+        assert.equal(samples.length, 2);
+        for (const [key, value] of Object.entries(performance)) assert.equal(samples[0][key], value);
+        assert.equal(typeof samples[0].uptimeSeconds, 'number');
+        assert.equal(typeof samples[0].playing, 'boolean');
+        assert.ok(samples[0].workerWorkingSetMiB > 0);
+        assert.notEqual(samples[0].workerWorkingSetMiB, 90000);
+        assert.equal(samples[0].url, undefined);
+        assert.equal(samples[1].partial, true);
+        assert.equal(samples[1].windowVisible, true);
+        assert.equal(samples[1].windowMinimized, false);
+        assert.equal(samples[1].cpuPercent, undefined);
+        assert.equal(samples[1].privateMiB, undefined);
+    }
     assert.equal(replies.get(5).ok, true);
     assert.ok(existsSync(join(data, replies.get(5).path)));
 

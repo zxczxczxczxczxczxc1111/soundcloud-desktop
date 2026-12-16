@@ -272,14 +272,30 @@ function createMaintenance({ directory, legacyDirectory, workerPath, library, di
             integrations.setting('backupLastAt'), Date.now())) return save(true);
         return undefined;
     };
-    const timer = setInterval(() => {
+    function recordPerformance(args) {
+        if (closed || !Array.isArray(args) || args.length !== 1) return;
+        const [sample] = args;
+        if (!sample || typeof sample !== 'object' || Array.isArray(sample)) return;
+        const { cpuPercent, privateMiB, processes, windowVisible, windowMinimized, partial } = sample;
+        const valid = [
+            [cpuPercent, (value) => Number.isFinite(value) && value >= 0 && value <= 100],
+            [privateMiB, (value) => Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER],
+            [processes, (value) => Number.isSafeInteger(value) && value >= 1],
+            [windowVisible, (value) => typeof value === 'boolean'],
+            [windowMinimized, (value) => typeof value === 'boolean'],
+        ];
+        if (typeof partial !== 'boolean'
+            || !valid.every(([value, check]) => (partial && value === undefined) || check(value))) return;
         diagnostics.record('performance', { ...integrations.playbackStatus(),
-            uptimeSeconds: Math.floor(process.uptime()), workingSetMiB: process.memoryUsage.rss() / 1024 ** 2 });
-        void tick();
-    }, 60000);
+            uptimeSeconds: Math.floor(process.uptime()), workerWorkingSetMiB: process.memoryUsage.rss() / 1024 ** 2,
+            cpuPercent, privateMiB, processes, windowVisible, windowMinimized, partial });
+    }
+
+    const timer = setInterval(() => { void tick(); }, 60000);
     timer.unref();
     return {
         save, exportFile, openFile, backups, restore, report, saveRecap, seenRecap, recapPending, tick, recordSiteSettings,
+        recordPerformance,
         async close() {
             closed = true;
             clearInterval(timer);

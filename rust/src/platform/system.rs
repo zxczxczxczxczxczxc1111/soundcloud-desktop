@@ -29,9 +29,10 @@ use windows_sys::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 IsWindowVisible, KillTimer, RegisterWindowMessageW, SetTimer,
-                PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_COMMAND, WM_DPICHANGED,
-                WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY,
-                WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_TIMER,
+                PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, SWP_HIDEWINDOW, SWP_SHOWWINDOW, WINDOWPOS,
+                WM_COMMAND, WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
+                WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+                WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED,
                 WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
             },
         },
@@ -67,6 +68,7 @@ pub enum SystemEvent {
     Suspend,
     Wake,
     PreShutdown,
+    VisibilityChanged,
 }
 
 pub struct WindowIntegration(Option<Rc<State>>);
@@ -93,9 +95,6 @@ impl WindowIntegration {
         mode: WindowMode,
         callback: impl Fn(SystemEvent) + 'static,
     ) -> Result<Self> {
-        if mode == WindowMode::Disabled {
-            return Ok(Self(None));
-        }
         let hwnd = hwnd as HWND;
         let state = Rc::new(State {
             hwnd,
@@ -171,7 +170,7 @@ impl State {
     }
 
     fn schedule_taskbar(&self, reset: bool) {
-        if self.live.get() {
+        if self.live.get() && self.mode != WindowMode::Disabled {
             if reset {
                 self.reset_taskbar.set(true);
                 self.taskbar_attempt.set(0);
@@ -324,6 +323,16 @@ unsafe extern "system" fn window_proc(
             state.finish();
             None
         }
+        WM_WINDOWPOSCHANGED => {
+            if (lparam as *const WINDOWPOS)
+                .as_ref()
+                .is_some_and(|position| position.flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW) != 0)
+            {
+                state.emit(SystemEvent::VisibilityChanged);
+            }
+            None
+        }
+        _ if state.mode == WindowMode::Disabled => None,
         WM_TIMER if wparam == TIMER => {
             state.activity();
             state.schedule_taskbar(false);

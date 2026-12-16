@@ -134,6 +134,7 @@ pub struct Panel {
     _context: WebContext,
     ready: Rc<Cell<bool>>,
     load_failed: Rc<Cell<bool>>,
+    visible: Cell<Option<bool>>,
     trace: Trace,
 }
 
@@ -308,6 +309,7 @@ impl Panel {
             _context: context,
             ready,
             load_failed,
+            visible: Cell::new(Some(false)),
             trace,
         })
     }
@@ -325,7 +327,9 @@ impl Panel {
     }
 
     pub fn focus(&self) {
-        let _ = self.webview.focus();
+        if self.visible.get() == Some(true) {
+            let _ = self.webview.focus();
+        }
     }
 
     pub fn open(
@@ -334,30 +338,52 @@ impl Panel {
         kind: Kind,
         status: &SiteState,
         proxy_recovery: bool,
+        visible: bool,
     ) -> Result<(), Box<dyn Error>> {
         self.post(&open_payload(scope, kind, status, proxy_recovery))
             .inspect_err(|_| self.trace.mark("open-message-failed"))?;
-        self.webview
-            .set_visible(true)
-            .inspect_err(|_| self.trace.mark("show-failed"))?;
-        unsafe {
-            SetWindowPos(
-                self.webview.hwnd().0,
-                HWND_TOP,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-        if let Err(error) = self.webview.focus() {
-            self.trace.mark("focus-failed");
+        if let Err(error) = self.visibility(visible).and_then(|_| {
+            if visible {
+                self.webview
+                    .focus()
+                    .inspect_err(|_| self.trace.mark("focus-failed"))?;
+            }
+            Ok(())
+        }) {
             self.close(None);
             return Err(error.into());
         }
-        self.trace.mark("shown");
         Ok(())
+    }
+
+    pub fn visibility(&self, visible: bool) -> wry::Result<bool> {
+        if self.visible.get() == Some(visible) {
+            return Ok(false);
+        }
+        self.visible.set(None);
+        self.webview.set_visible(visible).inspect_err(|_| {
+            self.trace.mark(if visible {
+                "show-failed"
+            } else {
+                "hide-failed"
+            });
+        })?;
+        self.visible.set(Some(visible));
+        if visible {
+            unsafe {
+                SetWindowPos(
+                    self.webview.hwnd().0,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            self.trace.mark("shown");
+        }
+        Ok(true)
     }
 
     pub fn state(&self, status: &SiteState) {
@@ -368,8 +394,9 @@ impl Panel {
 
     pub fn close(&self, site: Option<&WebView>) {
         let _ = self.post(&serde_json::json!({ "type": "close" }));
-        let _ = self.webview.set_visible(false);
-        if let Some(site) = site {
+        let was_visible = self.visible.get() == Some(true);
+        let _ = self.visibility(false);
+        if let Some(site) = site.filter(|_| was_visible) {
             let _ = site.focus();
         }
     }

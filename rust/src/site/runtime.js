@@ -40,8 +40,12 @@ function scSubscribeUser(listener) {
     let mediaTrack, wavePreferences, waveCheckpoint;
     let timer, scheduled = false, suspended = false;
     let checkpointing = false, checkpointUser = 0, hiddenProof;
+    const hasWindowVisibility = typeof scIsWindowHidden === 'function' && typeof scSubscribeWindowHidden === 'function';
+    let accountHidden = false;
     let siteApi, moduleRetryAt = 0;
-    const newIdentity = (profile = '') => ({ profile, id: 0, until: 0, checkedAt: 0, failures: 0, pending: null });
+    const newIdentity = (profile = '') => ({
+        profile, session: Symbol(), id: 0, until: 0, checkedAt: 0, failures: 0, pending: null,
+    });
     let identity = newIdentity();
     const now = () => Date.now();
 
@@ -171,13 +175,26 @@ function scSubscribeUser(listener) {
         return Math.min(300000, minimum * 2 ** Math.min(entry.failures++, 5));
     }
 
+    function verifiedUser(entry, fresh) {
+        if (now() < entry.until && (!fresh || !entry.id || now() - entry.checkedAt < 5000)) return entry.id;
+        entry.pending ??= verifyAccount(entry).finally(() => { entry.pending = null; });
+        return entry.pending;
+    }
+
     scRecapIdentity = owner => owner && identity.id === owner ? identity.recap : undefined;
     scSiteReadUser = async fresh => {
         const entry = readIdentity();
         if (!entry.profile) return 0;
-        if (now() < entry.until && (!fresh || !entry.id || now() - entry.checkedAt < 5000)) return entry.id;
-        entry.pending ??= verifyAccount(entry).finally(() => { entry.pending = null; });
-        return entry.pending;
+        const owner = entry.id;
+        const request = verifiedUser(entry, fresh);
+        if (typeof request === 'number') return request;
+        const verified = await request;
+        const current = readIdentity();
+        if (current === entry) return verified;
+        if (!owner || current.session !== entry.session) return 0;
+        // Видимость отзывает старую проверку. Продолжить можно один раз с новой проверкой того же владельца.
+        const updated = await verifiedUser(current, fresh);
+        return readIdentity() === current && updated === owner ? owner : 0;
     };
 
     function needsUserArgument(channel) {
@@ -217,7 +234,7 @@ function scSubscribeUser(listener) {
                 return;
             }
             if (channel === 'soundcloud:playback') {
-                if (['play', 'pause', 'next', 'previous'].includes(args[0])) scLegacySite.playback(args[0]);
+                if (['play', 'pause', 'next', 'previous'].includes(args[0])) scCommandPlayback(args[0]);
                 return;
             }
             if (localReports.has(channel)) return;
@@ -568,14 +585,57 @@ function scSubscribeUser(listener) {
 
     function onVisibility() {
         if (!allowed()) return;
+        if (document.hidden && !suspended) {
+            const bar = document.querySelector('.playControls');
+            if (bar && !bar.matches(scAdPlayback) &&
+                bar.querySelector('.playControls__play[aria-busy="true"], .playControls__play.loading, .playbackTimeline [aria-busy="true"], .playControls__loading')) {
+                scPlaybackWake('loading');
+            }
+        }
+        if (!hasWindowVisibility) {
+            recheckOnVisibility(document.hidden);
+        } else if (document.hidden) {
+            if (scIsWindowHidden()) hideAccountOnce();
+        } else if (!suspended && readIdentity().profile) {
+            scheduleRefresh();
+        }
+    }
+
+    function hideAccountOnce() {
+        // При выходе окно уже скрыто, но WebView ещё сохраняет данные на видимой странице.
+        if (accountHidden || !document.hidden) return;
+        accountHidden = true;
+        recheckOnVisibility(true);
+    }
+
+    function onWindowVisibility() {
+        if (scIsWindowHidden()) {
+            hideAccountOnce();
+        } else {
+            accountHidden = false;
+            recheckOnVisibility(false);
+        }
+    }
+
+    function recheckOnVisibility(hidden) {
+        if (suspended || !allowed()) return;
         const account = readIdentity();
-        if (!account.id) return;
-        hiddenProof = document.hidden && account.id && account.until > now()
+        if (!account.profile || (!account.id && account.until > now())) return;
+        hiddenProof = hidden && account.id && account.until > now()
             ? { profile: account.profile, id: account.id, expires: now() + 750 } : undefined;
         identity = { ...account, until: 0, pending: null };
-        if (!document.hidden) {
+        if (!hidden) {
             void scUser();
             scheduleRefresh();
+        }
+    }
+
+    function onMediaTransition(event) {
+        if (suspended || !document.hidden || !event.isTrusted ||
+            !(event.target instanceof HTMLAudioElement) || !allowed()) return;
+        const bar = document.querySelector('.playControls');
+        if (bar?.querySelector('.playbackSoundBadge__titleLink') && !bar.matches(scAdPlayback)) {
+            scPlaybackWake('auto');
         }
     }
 
@@ -624,6 +684,8 @@ function scSubscribeUser(listener) {
     }
     document.addEventListener('DOMContentLoaded', loop, { once: true });
     if (!qa) document.addEventListener('playing', connectMedia, true);
+    document.addEventListener('play', onMediaTransition, true);
+    document.addEventListener('ended', onMediaTransition, true);
     window.navigation?.addEventListener('navigate', onNavigate);
     function onRouteChange() {
         scheduleRefresh();
@@ -640,6 +702,7 @@ function scSubscribeUser(listener) {
     document.addEventListener('submit', onAuthChange, true);
     document.addEventListener('click', onLibraryClick, true);
     document.addEventListener('visibilitychange', onVisibility);
+    if (hasWindowVisibility) scSubscribeWindowHidden(onWindowVisibility);
     window.addEventListener('online', () => radar?.wake());
     scWakeAfterSleep = () => {
         if (suspended || !allowed()) return;

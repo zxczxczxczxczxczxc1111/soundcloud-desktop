@@ -2188,6 +2188,107 @@ it('Ф3: свет блока: три пятна плывут, пока трек 
     expect(phase() - paused).toBeLessThan(1.5);
 });
 
+it('в скрытом окне Волна ставит отрисовку на паузу, а при показе сразу обновляет форму и продолжает движение света', async () => {
+    const site = fakeSite(relatedTracks);
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const setHidden = (value: boolean): void => {
+        hidden.mockReturnValue(value);
+        document.dispatchEvent(new Event('visibilitychange'));
+    };
+    const schedule = vi.spyOn(window, 'setInterval');
+    const cancel = vi.spyOn(window, 'clearInterval');
+    const cancelFrame = vi.spyOn(window, 'cancelAnimationFrame');
+    vi.spyOn(HTMLCanvasElement.prototype, 'clientWidth', 'get').mockReturnValue(120);
+    vi.spyOn(HTMLCanvasElement.prototype, 'clientHeight', 'get').mockReturnValue(30);
+    const draw = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        scale: vi.fn(), fillRect: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    const glow = (): HTMLElement => document.querySelector<HTMLElement>('#sc-wave .scw-glow')!;
+    const phase = (): number => -parseFloat(glow().style.getPropertyValue('--scw-glow-t'));
+    const motion = (): string => getComputedStyle(glow().querySelector('i')!).animationPlayState;
+    const time = (): string | null | undefined => document.querySelector('#sc-wave .scw-time')?.textContent;
+
+    window.eval(waveScript());
+    await vi.advanceTimersByTimeAsync(100);
+    document.querySelector<HTMLButtonElement>('#sc-wave .scw-play')!.click();
+    await vi.advanceTimersByTimeAsync(1300);
+    const before = phase();
+    expect(before).toBeGreaterThan(0);
+    const visualTimers = schedule.mock.calls.flatMap(([, delay], index) => delay === 250 ? [[schedule.mock.results[index].value]] : []);
+    expect(visualTimers.length).toBeGreaterThan(0);
+
+    window.dispatchEvent(new Event('resize'));
+    setHidden(true);
+    expect(cancel.mock.calls).toEqual(expect.arrayContaining(visualTimers));
+    expect(cancelFrame).toHaveBeenCalledOnce();
+    draw.mockClear();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(draw).not.toHaveBeenCalled();
+    expect(motion()).toBe('paused');
+
+    const queue = site.player.getQueue().slice();
+    const title = (): string | null | undefined => document.querySelector('#sc-wave .scw-track')?.textContent;
+    const first = title();
+    site.setItems(queue, 1);
+    position = 12_000;
+    await vi.advanceTimersByTimeAsync(2400);
+    // Секундная проверка отработала: смена трека пересобрала блок с замершей фазой.
+    expect(title()).toMatch(/^Rel /);
+    expect(title()).not.toBe(first);
+    expect(motion()).toBe('paused');
+    expect(phase()).toBeGreaterThanOrEqual(before);
+    expect(phase() - before).toBeLessThan(0.75);
+    const frozen = phase();
+    expect(time()).not.toContain('0:12');
+
+    setHidden(false);
+    setHidden(true);
+    setHidden(false);
+    setHidden(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(time()).toContain('0:12');
+    expect(motion()).not.toBe('paused');
+    draw.mockClear();
+    await vi.advanceTimersByTimeAsync(260);
+    expect(draw).toHaveBeenCalledTimes(1);
+
+    site.player.pauseCurrent();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(motion()).toBe('paused');
+    expect(phase()).toBeGreaterThan(frozen);
+    expect(phase() - frozen).toBeLessThan(0.75);
+});
+
+it('подключение и повторная установка Волны в скрытом окне не оставляют фоновых таймеров', async () => {
+    fakeSite(relatedTracks);
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    const schedule = vi.spyOn(window, 'setInterval');
+    const cancel = vi.spyOn(window, 'clearInterval');
+    const host = window as unknown as WaveWindow;
+
+    window.eval(waveScript());
+    await vi.advanceTimersByTimeAsync(100);
+    const first = document.getElementById('sc-wave');
+    expect(first).not.toBeNull();
+    window.eval(waveScript());
+    await vi.advanceTimersByTimeAsync(100);
+    expect(first?.isConnected).toBe(false);
+    expect(schedule.mock.calls.map(([, delay]) => delay)).toEqual([1000, 1000]);
+
+    schedule.mockClear();
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event('visibilitychange'));
+    const visualTimers = schedule.mock.results.map(({ value }) => [value]);
+    expect(visualTimers.length).toBeGreaterThan(0);
+    host.__disposeWave?.();
+    expect(cancel.mock.calls).toEqual(expect.arrayContaining(visualTimers));
+    schedule.mockClear();
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(schedule).not.toHaveBeenCalled();
+    expect(document.getElementById('sc-wave')).toBeNull();
+});
+
 // Треки по id для trackBatch: из списка, остальные заготовкой
 const batchOf =(list: WaveTrack[]) => (query: Record<string, unknown>): WaveTrack[] =>
     String(query.ids).split(',').map((id) => list.find((track) => track.id === Number(id)) ?? { id: Number(id), kind: 'track', user_id: 700, duration: 200000, title: 'Seed ' + id });

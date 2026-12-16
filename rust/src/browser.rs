@@ -67,6 +67,7 @@ pub fn create(
     };
     let webview = WebViewBuilder::new_with_web_context(context)
         .with_bounds(bounds)
+        .with_visible(false)
         .with_devtools(false)
         .with_hotkeys_zoom(false)
         .with_background_color((18, 18, 18, 255))
@@ -625,6 +626,7 @@ pub enum Control {
     Resume,
     PreShutdown,
     Sync,
+    WindowHidden,
 }
 
 pub fn control(
@@ -646,6 +648,7 @@ pub fn control(
         Control::Resume => "resume",
         Control::PreShutdown => "preShutdown",
         Control::Sync => "sync",
+        Control::WindowHidden => "windowHidden",
     };
     let nonce = serde_json::to_string(crate::transport::nonce())?;
     let data = serde_json::to_string(data)?;
@@ -653,6 +656,14 @@ pub fn control(
         webview,
         &format!("window.__scDesktop?.control('{name}', {data}, {nonce})"),
     )
+}
+
+pub fn report_window_hidden(webview: &WebView, hidden: bool) {
+    let _ = control(
+        webview,
+        Control::WindowHidden,
+        &serde_json::Value::Bool(hidden),
+    );
 }
 
 pub fn flush(webview: &WebView, ticket: u64) -> Result<(), Box<dyn Error>> {

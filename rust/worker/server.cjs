@@ -95,7 +95,7 @@ function write(output, line) {
     });
 }
 
-async function serveRequests(input, output, dispatch) {
+async function serveRequests(input, output, dispatch, recordPerformance) {
     const pending = new Set();
     const tails = { ordinary: Promise.resolve(), urgent: Promise.resolve() };
     let pendingBytes = 0;
@@ -147,7 +147,19 @@ async function serveRequests(input, output, dispatch) {
                 await Promise.race(pending);
             }
             if (outputError) break;
-            enqueue(decode(line), size);
+            const frame = decode(line);
+            const { message } = frame;
+            // Служебный кадр от Rust не ждёт ответа и не занимает очередь запросов.
+            if (recordPerformance && message?.id === 0 && message.user === 0
+                && message.trusted === true && message.channel === 'desktop:performance') {
+                try {
+                    if (size <= 512) recordPerformance(message.args);
+                } catch {
+                    console.warn('performance-sample-failed');
+                }
+                continue;
+            }
+            enqueue(frame, size);
         }
     } catch (error) {
         inputError = error;
@@ -165,7 +177,7 @@ async function serve({ directory, legacyDirectory, workerPath, input = process.s
     if (!storage) throw Object.assign(new Error('invalid-data-directory'), { code: 'invalid-data-directory' });
     const services = createServices({ directory: storage, legacyDirectory, workerPath, captureDiagnostics });
     try {
-        await serveRequests(input, output, services.dispatch);
+        await serveRequests(input, output, services.dispatch, services.recordPerformance);
     } finally {
         await services.close();
     }

@@ -5,7 +5,7 @@ import { CROSSFADE_STAGES } from './wave/quiet';
 
 const events = new Set(['session.start', 'session.end', 'performance', 'runtime.error', 'runtime.warn', 'renderer.gone', 'renderer.unresponsive', 'renderer.responsive', 'page.loaded', 'page.load-failed', 'page.soft-navigation', 'system.suspend', 'system.resume', 'gpu.status', 'process.gone', 'wave.empty', 'wave.filtered', 'wave.crossfade', 'radar.built', 'site.modules-missing', 'backup.saved', 'backup.failed', 'backup.restored', 'backup.restore-failed']);
 const numbers = new Set([
-    'cpuPercent', 'workingSetMiB', 'privateMiB', 'processes', 'loopP95Ms', 'loopMaxMs', 'updates', 'trackChanges', 'sinceUpdateMs', 'sinceProgressMs', 'exitCode', 'errorCode', 'line',
+    'cpuPercent', 'workingSetMiB', 'workerWorkingSetMiB', 'privateMiB', 'processes', 'loopP95Ms', 'loopMaxMs', 'updates', 'trackChanges', 'sinceUpdateMs', 'sinceProgressMs', 'exitCode', 'errorCode', 'line',
     'droppedEvents', 'uptimeSeconds', 'waveSeen', 'waveArtistTracks', 'waveMoodTags', 'waveExcluded', 'waveCopies', 'waveCyrillic', 'waveFamily', 'waveAccepted', 'waveNeighborAsked', 'waveNeighborFound', 'waveNeighborAccepted', 'waveNeighborFailed', 'backupMs', 'backupKiB', 'prepMs', 'leftMs',
     'radarReleases', 'radarOwn', 'radarChannel', 'radarUploads', 'radarFan', 'radarLate', 'radarAccounts', 'radarChecked', 'radarFailed',
 ]);

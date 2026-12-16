@@ -10,6 +10,7 @@ mod desktop_host;
 mod migration;
 mod panel;
 mod panel_commands;
+mod performance;
 mod platform;
 mod profile;
 #[cfg(feature = "qa")]
@@ -20,6 +21,7 @@ mod site_state;
 mod transport;
 mod tray;
 mod update;
+mod visibility;
 mod windowing;
 
 use std::{
@@ -43,6 +45,7 @@ use tao::{
     platform::windows::WindowExtWindows,
     window::Window,
 };
+use visibility::Visibility;
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{
         GetKeyState, VK_0, VK_ADD, VK_B, VK_ESCAPE, VK_F, VK_F1, VK_F5, VK_H, VK_LEFT, VK_MENU,
@@ -97,6 +100,11 @@ enum HostEvent {
         url: String,
         sync: Option<u64>,
         state: Box<site_state::SiteState>,
+    },
+    PlaybackWake {
+        generation: u64,
+        url: String,
+        signal: visibility::PlaybackSignal,
     },
     Cover {
         generation: u64,
@@ -186,8 +194,13 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
         &config.platform,
         config.instance,
     )?;
-    let transport =
-        transport::install(&webview, &proxy, generation.clone(), config.storage.clone())?;
+    let transport = transport::install(
+        &webview,
+        &proxy,
+        generation.clone(),
+        config.storage.clone(),
+        window.hwnd(),
+    )?;
     #[cfg(feature = "qa")]
     let mut qa = qa::Qa::new(&config.diagnostic_path)?;
     let mut zoom = windowing::ResponsiveZoom::default();
@@ -201,6 +214,9 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
     if window_state.start_maximized() {
         window.set_maximized(true);
     }
+    let mut visibility = Visibility::default();
+    observe_window(&mut visibility, &window, false);
+    visibility.apply(&webview, Instant::now());
     window_state.observe(&window);
     desktop.window_shown();
     window.request_redraw();
@@ -248,6 +264,8 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
             *flow = if now >= deadline { ControlFlow::Exit } else { ControlFlow::WaitUntil(deadline) };
             return;
         }
+        visibility.generation(current);
+        let mut check_window = false;
         if let Some((_, label)) = incognito_status.filter(|(deadline, _)| now >= *deadline) {
             incognito_status = None;
             if window.title().strip_prefix(TITLE).and_then(|tail| tail.strip_prefix(" · ")) == Some(label) {
@@ -277,6 +295,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                 if matches!(exit, RunExit::Quit) {
                     closing = None;
                     window.set_visible(true);
+                    check_window = true;
                     desktop.window_shown();
                     desktop.restore_playback(&access);
                     let _ = browser::control(&webview, browser::Control::Sync, &serde_json::Value::Null);
@@ -313,6 +332,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     *flow = ControlFlow::Exit;
                     return;
                 }
+                check_window = true;
             } else if acknowledged {
                 if let Some(installed) = config.installed.as_ref().filter(|installed| installed.pending(&config.storage)) {
                     if window_state.save().is_ok() && transport.finish_worker() {
@@ -342,6 +362,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                         *flow = ControlFlow::Exit;
                         return;
                     }
+                    check_window |= stopped;
                 }
                 UpdateDecision::Prepare => {
                     desktop.clear_playback(&access);
@@ -367,6 +388,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                             *flow = ControlFlow::Exit;
                             return;
                         }
+                        check_window = true;
                         show_status(&window, desktop.english(), "Обновление отложено");
                         incognito_status = Some((
                             Instant::now() + Duration::from_secs(5),
@@ -389,17 +411,21 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                 window_id, event, ..
             } if window_id == window.id() => match event {
                 WindowEvent::CloseRequested => {
-                    close_window(&mut desktop, &access, &mut closing);
+                    close_window(&mut desktop, &access, &mut closing, &mut visibility);
+                    check_window = true;
                 }
                 WindowEvent::Destroyed => {
                     *flow = ControlFlow::Exit;
                     return;
                 }
                 WindowEvent::Resized(size) => {
-                    if closing.is_none() && access.platform.close_to_tray() && window.is_minimized() {
-                        desktop.close(None);
-                        window.set_visible(false);
-                    } else {
+                    check_window = true;
+                    if window.is_minimized() {
+                        if closing.is_none() && access.platform.close_to_tray() {
+                            desktop.close(None);
+                            window.set_visible(false);
+                        }
+                    } else if size.width != 0 && size.height != 0 {
                         resize_site(&window, &webview, &mut zoom, size, window.scale_factor(), desktop.english());
                         desktop.resize(chrome::web_bounds(size, window.scale_factor()));
                         window_state.observe(&window);
@@ -411,9 +437,12 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     new_inner_size,
                     ..
                 } => {
-                    resize_site(&window, &webview, &mut zoom, *new_inner_size, scale_factor, desktop.english());
-                    desktop.resize(chrome::web_bounds(*new_inner_size, scale_factor));
-                    window_state.observe(&window);
+                    check_window = true;
+                    if !window.is_minimized() && new_inner_size.width != 0 && new_inner_size.height != 0 {
+                        resize_site(&window, &webview, &mut zoom, *new_inner_size, scale_factor, desktop.english());
+                        desktop.resize(chrome::web_bounds(*new_inner_size, scale_factor));
+                        window_state.observe(&window);
+                    }
                 }
                 WindowEvent::CursorMoved { position, .. } => chrome.moved(&window, position),
                 WindowEvent::CursorLeft { .. } => chrome.left(&window),
@@ -431,10 +460,12 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                         } else {
                             window.set_minimized(true);
                         }
+                        check_window = true;
                     }
                     Some(chrome::Button::Maximize) => window.set_maximized(!window.is_maximized()),
                     Some(chrome::Button::Close) => {
-                        close_window(&mut desktop, &access, &mut closing);
+                        close_window(&mut desktop, &access, &mut closing, &mut visibility);
+                        check_window = true;
                     }
                     Some(button) if closing.is_none() => {
                         let action = match button {
@@ -480,6 +511,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                 } if id == generation.load(Ordering::Relaxed) => {
                     chrome.set_loading(&window, false);
                     if success {
+                        browser::report_window_hidden(&webview, visibility.window_hidden());
                         window.set_title(TITLE);
                         window.request_redraw();
                         if let Some(label) = migration_notice.take() {
@@ -509,12 +541,14 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                 HostEvent::BrowserFailed { generation: source, failure, url } if closing.is_none() && source == current => {
                     match failure {
                         browser::Failure::Renderer => {
+                            visibility.clear_playback();
                             chrome.set_loading(&window, false);
                             desktop.navigation_started(&webview, &transport);
                             let retry = url.is_some_and(|url| recovery.schedule(source, url, Instant::now()));
                             show_status(&window, desktop.english(), if retry { "Восстанавливаю страницу" } else { "Страница закрылась. Обнови её вручную" });
                         }
                         browser::Failure::Browser => {
+                            visibility.clear_playback();
                             recovery.browser_exited();
                             chrome.set_loading(&window, false);
                             desktop.navigation_started(&webview, &transport);
@@ -549,14 +583,19 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     generation: source,
                     url,
                 } if source == current => {
-                    if desktop.source_changed(&webview, &transport, &url)
+                    let sync = desktop.source_changed(&webview, &transport, &url);
+                    if browser::is_music_page(&url)
                         && webview.url().is_ok_and(|current| current == url)
                     {
-                        let _ = browser::control(
-                            &webview,
-                            browser::Control::Sync,
-                            &serde_json::Value::Null,
-                        );
+                        // Разрешённый SPA-маршрут может вернуться после показа окна на странице входа.
+                        browser::report_window_hidden(&webview, visibility.window_hidden());
+                        if sync {
+                            let _ = browser::control(
+                                &webview,
+                                browser::Control::Sync,
+                                &serde_json::Value::Null,
+                            );
+                        }
                     }
                 }
                 HostEvent::Shortcut(action) if closing.is_none() => {
@@ -574,10 +613,10 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     chrome.history(&window, back, forward)
                 }
                 HostEvent::Tray(tray::Action::Show) if closing.is_none() => {
-                    reveal(&desktop, &access);
+                    reveal(&desktop, &access, &mut visibility);
                 }
                 HostEvent::Tray(tray::Action::Settings) if closing.is_none() => {
-                    reveal(&desktop, &access);
+                    reveal(&desktop, &access, &mut visibility);
                     if desktop.open(&access, panel::Kind::Settings, false).is_err() {
                         show_status(&window, desktop.english(), "Не удалось открыть настройки");
                     }
@@ -588,9 +627,10 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                 HostEvent::Tray(tray::Action::Hide) => {
                     desktop.close(None);
                     window.set_visible(false);
+                    check_window = true;
                 }
                 HostEvent::Tray(tray::Action::Exit) => {
-                    request_exit(&desktop, &access, &mut closing);
+                    request_exit(&desktop, &access, &mut closing, &mut visibility);
                 }
                 HostEvent::Tray(tray::Action::Playback(action)) if closing.is_none() => {
                     perform_shortcut(&mut desktop, &access, Shortcut::Open(action));
@@ -615,6 +655,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     && source == current
                     && webview.url().is_ok_and(|current| current == url) =>
                 {
+                    visibility.observe(state.track.as_ref(), now);
                     if state.user != 0 {
                         if let Some((path, started)) = launch_track.take() {
                             if started.elapsed() < Duration::from_secs(30) && webview.url().is_ok_and(|u| url::Url::parse(&u).is_ok_and(|p| p.path().eq_ignore_ascii_case(&path))) {
@@ -628,6 +669,13 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     network_page.update(browser::NetworkPage::session_seen);
                     access.proxy_recovery = false;
                     desktop.update_site(&access, &tray, url, sync, *state);
+                }
+                HostEvent::PlaybackWake { generation: source, url, signal }
+                    if closing.is_none()
+                        && source == current
+                        && webview.url().is_ok_and(|current| current == url) =>
+                {
+                    visibility.signal(signal, now);
                 }
                 HostEvent::Cover {
                     generation,
@@ -668,7 +716,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     match desktop.panel_request(&mut access, request) {
                         Some(PanelExit::Network(change)) => {
                             profile_change = Some(change);
-                            request_exit(&desktop, &access, &mut closing);
+                            request_exit(&desktop, &access, &mut closing, &mut visibility);
                         }
                         Some(PanelExit::ProxyRestart) => {
                             exit = RunExit::Profile;
@@ -680,7 +728,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                                 .filter(|_| config.installed.as_ref().is_some_and(|i| i.pending(&config.storage)))
                             {
                                 manual_update = Some((request, route));
-                                request_exit(&desktop, &access, &mut closing);
+                                request_exit(&desktop, &access, &mut closing, &mut visibility);
                             } else {
                                 desktop.reply(request.scope, &transport::panel_reply(request.id, Err("update-unavailable")));
                             }
@@ -708,6 +756,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     incognito_status = Some((Instant::now() + Duration::from_secs(3), label));
                 }
                 HostEvent::IncognitoInitial(enabled) if closing.is_none() => tray.init_incognito(enabled),
+                HostEvent::System(platform::SystemEvent::VisibilityChanged) => check_window = true,
                 HostEvent::System(event) if closing.is_none() => {
                     let _ = desktop.system(&access, event);
                 }
@@ -748,13 +797,19 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
             chrome.set_recap(&window, desktop.recap_visible(current));
             chrome.set_english(&window, desktop.english());
         }
+        if check_window {
+            sync_window_views(&mut visibility, &desktop, &access, closing.is_some());
+        } else {
+            visibility.apply(&webview, Instant::now());
+        }
         let next = closing
             .map(|state| state.deadline)
             .or_else(|| desktop.next_wake().into_iter()
                 .chain(incognito_status.map(|(deadline, _)| deadline))
                 .chain(recovery.next_wake())
                 .chain(startup_update.as_ref().map(StartupUpdate::next_wake))
-                .chain(desktop.recap_wake()).min());
+                .chain(desktop.recap_wake()).min())
+            .into_iter().chain(visibility.next_wake()).min();
         #[cfg(feature = "qa")]
         let next = if closing.is_some() {
             next
@@ -1032,28 +1087,59 @@ fn interrupts_startup_update(event: &Event<'_, HostEvent>) -> bool {
         if state.track.as_ref().is_some_and(|track| track.is_playing))
 }
 
-fn close_window(desktop: &mut Desktop, access: &Access<'_>, closing: &mut Option<Closing>) {
+fn observe_window(visibility: &mut Visibility, window: &Window, closing: bool) {
+    visibility.window(window.is_visible(), window.is_minimized(), closing);
+}
+
+fn sync_window_views(
+    visibility: &mut Visibility,
+    desktop: &Desktop,
+    access: &Access<'_>,
+    closing: bool,
+) {
+    let visible = access.window.is_visible();
+    let minimized = access.window.is_minimized();
+    if visibility.window(visible, minimized, closing) {
+        browser::report_window_hidden(access.site, visibility.window_hidden());
+    }
+    visibility.apply(access.site, Instant::now());
+    desktop.window_visibility(access.window, visible && !minimized && !closing);
+}
+
+fn close_window(
+    desktop: &mut Desktop,
+    access: &Access<'_>,
+    closing: &mut Option<Closing>,
+    visibility: &mut Visibility,
+) {
     if closing.is_none() && access.platform.close_to_tray() {
         desktop.close(None);
         access.window.set_visible(false);
     } else {
-        request_exit(desktop, access, closing);
+        request_exit(desktop, access, closing, visibility);
     }
 }
 
-fn reveal(desktop: &Desktop, access: &Access<'_>) {
+fn reveal(desktop: &Desktop, access: &Access<'_>, visibility: &mut Visibility) {
     access.window.set_visible(true);
     access.window.set_minimized(false);
+    sync_window_views(visibility, desktop, access, false);
     access.window.set_focus();
     desktop.window_shown();
     desktop.focus_top(access.site);
 }
 
-fn request_exit(desktop: &Desktop, access: &Access<'_>, closing: &mut Option<Closing>) {
+fn request_exit(
+    desktop: &Desktop,
+    access: &Access<'_>,
+    closing: &mut Option<Closing>,
+    visibility: &mut Visibility,
+) {
     if closing.is_some() {
         return;
     }
     access.window.set_visible(false);
+    sync_window_views(visibility, desktop, access, true);
     desktop.clear_playback(access);
     *closing = Some(flush_page(access));
 }

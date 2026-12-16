@@ -366,6 +366,17 @@ impl Desktop {
         }
     }
 
+    pub fn window_visibility(&self, window: &Window, visible: bool) {
+        if let Some(panel) = &self.panel {
+            let shown = visible && self.opened.is_some();
+            match panel.visibility(shown) {
+                Ok(true) if shown && window.is_focused() => panel.focus(),
+                Ok(_) => {}
+                Err(error) => eprintln!("Не удалось изменить видимость панели: {error}"),
+            }
+        }
+    }
+
     pub fn update_site(
         &mut self,
         access: &Access<'_>,
@@ -627,6 +638,7 @@ impl Desktop {
             pending.kind,
             state.unwrap_or(&fallback),
             pending.mode == PanelMode::ProxyRecovery,
+            access.window.is_visible() && !access.window.is_minimized(),
         ) {
             self.close(Some(access.site));
             return Err(error);
@@ -1022,7 +1034,7 @@ impl Desktop {
                 }
             }
             SystemEvent::Suspend => {}
-            SystemEvent::TaskbarStage(_) => {}
+            SystemEvent::TaskbarStage(_) | SystemEvent::VisibilityChanged => {}
             SystemEvent::Activity { idle_ms, locked } => {
                 let next = (idle_ms, locked);
                 if self.activity != Some(next) {

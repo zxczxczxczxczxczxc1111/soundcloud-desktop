@@ -43,7 +43,7 @@ use windows_sys::Win32::{
 use wry::{WebView, WebViewExtWindows};
 
 use crate::{
-    browser, panel,
+    browser, panel, performance,
     site_state::{valid_setting, Settings, SiteState, TrackInfo, TrackMeta, MAX_SAFE_INT},
     update, HostEvent,
 };
@@ -57,6 +57,7 @@ const STOP_TIMEOUT: Duration = Duration::from_millis(2_500);
 const UNAVAILABLE: &str = "storage-unavailable";
 const BUSY: &str = "storage-busy";
 const TIMEOUT: &str = "storage-timeout";
+const PERFORMANCE_CHANNEL: &str = "desktop:performance";
 
 pub fn nonce() -> &'static str {
     static NONCE: OnceLock<String> = OnceLock::new();
@@ -91,6 +92,7 @@ pub struct Transport {
     token: i64,
     shared: Arc<Shared>,
     storage: PathBuf,
+    window: isize,
     worker: Mutex<Option<JoinHandle<bool>>>,
 }
 
@@ -99,6 +101,7 @@ pub fn install(
     proxy: &EventLoopProxy<HostEvent>,
     generation: Arc<AtomicU64>,
     storage: PathBuf,
+    window: isize,
 ) -> Result<Transport, Box<dyn std::error::Error>> {
     let shared = Arc::new(Shared {
         source: generation,
@@ -171,6 +174,7 @@ pub fn install(
         token,
         shared,
         storage,
+        window,
         worker: Mutex::new(None),
     };
     transport.resume_worker();
@@ -192,12 +196,13 @@ impl Transport {
         if worker.is_some() {
             return true;
         }
-        self.shared.queue.lock().unwrap().reset_for_worker();
+        let worker_epoch = self.shared.queue.lock().unwrap().reset_for_worker();
         let coordinator = self.shared.clone();
         let storage = self.storage.clone();
+        let window = self.window;
         *worker = thread::Builder::new()
             .name("sc-storage".into())
-            .spawn(move || supervise(coordinator, storage))
+            .spawn(move || supervise(coordinator, storage, window, worker_epoch))
             .ok();
         if worker.is_none() {
             self.shared.fail(UNAVAILABLE);
@@ -351,6 +356,11 @@ enum DesktopMessage<'a> {
     ReloadFailed {
         nonce: &'a str,
     },
+    #[serde(rename = "playbackWake")]
+    PlaybackWake {
+        nonce: &'a str,
+        signal: crate::visibility::PlaybackSignal,
+    },
 }
 
 fn site_event(message: &str, expected: &str, generation: u64, url: String) -> Option<HostEvent> {
@@ -358,6 +368,13 @@ fn site_event(message: &str, expected: &str, generation: u64, url: String) -> Op
         return None;
     }
     match serde_json::from_str(message).ok()? {
+        DesktopMessage::PlaybackWake { nonce, signal } if nonce == expected => {
+            Some(HostEvent::PlaybackWake {
+                generation,
+                url,
+                signal,
+            })
+        }
         DesktopMessage::State {
             nonce,
             user,
@@ -616,12 +633,14 @@ impl PlaybackQueue {
 #[derive(Default)]
 struct Queue {
     next: u64,
+    worker_epoch: u64,
     pending: HashMap<u64, Ticket>,
     outgoing: VecDeque<Request>,
     backup_site_settings: Settings,
     send_backup_site_settings: bool,
     playback: PlaybackQueue,
     incognito: VecDeque<Request>,
+    performance: Option<Box<RawValue>>,
     awaiting: Option<u64>,
     awaiting_fast: Option<u64>,
     pending_bytes: usize,
@@ -635,16 +654,18 @@ struct Queue {
 }
 
 impl Queue {
-    fn reset_for_worker(&mut self) {
+    fn reset_for_worker(&mut self) -> u64 {
         let backup_site_settings = std::mem::take(&mut self.backup_site_settings);
         *self = Self {
             next: self.next,
+            worker_epoch: self.worker_epoch.wrapping_add(1),
             response_count: self.response_count,
             response_bytes: self.response_bytes,
             send_backup_site_settings: !backup_site_settings.is_empty(),
             backup_site_settings,
             ..Self::default()
         };
+        self.worker_epoch
     }
 
     fn has_work(&self) -> bool {
@@ -673,6 +694,11 @@ impl Queue {
         (self.has_fast() && self.awaiting_fast.is_none())
             || ((self.send_backup_site_settings || !self.outgoing.is_empty())
                 && self.awaiting.is_none())
+            || (self.performance.is_some() && self.idle_for_performance())
+    }
+
+    fn idle_for_performance(&self) -> bool {
+        !self.stopping && self.failed.is_none() && self.pending.is_empty() && !self.has_work()
     }
 
     fn remember_backup_site_settings(&mut self, values: &Settings) -> bool {
@@ -698,6 +724,19 @@ impl Queue {
     }
 
     fn take_request(&mut self) -> Option<Request> {
+        // Диагностика уступает любому запросу, даже поступившему после замера.
+        let performance = self.performance.take();
+        if self.idle_for_performance() {
+            if let Some(args) = performance {
+                return Some(Request {
+                    id: 0,
+                    user: 0,
+                    channel: PERFORMANCE_CHANNEL.to_owned(),
+                    args,
+                    trusted: true,
+                });
+            }
+        }
         if self.awaiting_fast.is_none() {
             if let Some(notice) = self.take_fast_notice() {
                 self.awaiting_fast = Some(notice.id);
@@ -805,6 +844,18 @@ struct Shared {
 }
 
 impl Shared {
+    fn performance(&self, worker_epoch: u64, sample: performance::Sample) {
+        let Ok(args) = to_raw_value(&[sample]) else {
+            return;
+        };
+        if let Ok(mut queue) = self.queue.try_lock() {
+            if queue.worker_epoch == worker_epoch && queue.idle_for_performance() {
+                queue.performance = Some(args);
+                self.ready.notify_all();
+            }
+        }
+    }
+
     fn submit_incognito(
         &self,
         recipient: Option<Recipient>,
@@ -1030,6 +1081,7 @@ impl Shared {
             queue.outgoing.clear();
             queue.playback = PlaybackQueue::default();
             queue.incognito.clear();
+            queue.performance = None;
             queue.awaiting = None;
             queue.awaiting_fast = None;
             queue.pending_bytes = 0;
@@ -1180,7 +1232,7 @@ fn parse_reply(message: &[u8]) -> Option<WorkerReply<'_>> {
     }
 }
 
-fn supervise(shared: Arc<Shared>, storage: PathBuf) -> bool {
+fn supervise(shared: Arc<Shared>, storage: PathBuf, window: isize, worker_epoch: u64) -> bool {
     if !shared.wait_for_first_request() {
         return false;
     }
@@ -1227,6 +1279,12 @@ fn supervise(shared: Arc<Shared>, storage: PathBuf) -> bool {
             reader_state.pipe_closed(false, failed);
         });
 
+    let sampler_state = Arc::downgrade(&shared);
+    let _sampler = performance::start(window, move |sample| {
+        if let Some(shared) = sampler_state.upgrade() {
+            shared.performance(worker_epoch, sample);
+        }
+    });
     let result = if writer.is_err() || reader.is_err() {
         Err(UNAVAILABLE)
     } else {
@@ -1514,6 +1572,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playback_wake_keeps_the_document_scope_and_requires_the_nonce() {
+        let url = "https://soundcloud.com/discover";
+        const PAUSE: &str = r#"{"desktop":"playbackWake","nonce":"key","signal":"pause"}"#;
+        assert!(matches!(
+            site_event(PAUSE, "key", 41, url.into()),
+            Some(HostEvent::PlaybackWake {
+                generation: 41,
+                url: route,
+                signal: crate::visibility::PlaybackSignal::Pause
+            }) if route == url
+        ));
+        assert!(site_event(PAUSE, "wrong", 41, url.into()).is_none());
+        for invalid in [
+            r#"{"desktop":"playbackWake","nonce":"key","signal":"visible"}"#,
+            r#"{"desktop":"playbackWake","nonce":"key","signal":"auto","duration":3600}"#,
+        ] {
+            assert!(site_event(invalid, "key", 41, url.into()).is_none());
+        }
+    }
+
+    #[test]
     fn backup_settings_precede_the_copy_and_survive_reconnecting_the_worker() {
         let mut queue = Queue {
             next: 1,
@@ -1740,6 +1819,37 @@ mod tests {
     }
 
     #[test]
+    fn performance_is_one_way_and_yields_to_pending_requests_or_shutdown() {
+        let sample = || Some(to_raw_value(&[serde_json::json!({"partial": true})]).unwrap());
+        let mut queue = Queue {
+            next: 1,
+            performance: sample(),
+            ..Queue::default()
+        };
+        assert!(!queue.has_work());
+        assert!(queue.can_take_request());
+        let frame = queue.take_request().unwrap();
+        assert_eq!(
+            (frame.id, frame.user, &*frame.channel),
+            (0, 0, PERFORMANCE_CHANNEL)
+        );
+        assert!(frame.trusted);
+        assert!(queue.pending.is_empty());
+
+        queue.performance = sample();
+        queue.push_incognito(None, 0, None).unwrap();
+        assert_eq!(queue.take_request().unwrap().channel, "desktop:incognito");
+        assert!(queue.performance.is_none());
+        assert!(!queue.idle_for_performance());
+
+        queue.reset_for_worker();
+        queue.performance = sample();
+        queue.stopping = true;
+        assert!(!queue.can_take_request());
+        assert!(queue.take_request().is_none());
+    }
+
+    #[test]
     fn accepts_only_authenticated_scalar_ids_and_argument_arrays() {
         let input =
             r#"{"nonce":"abc","id":9,"user":1,"channel":"soundcloud:probe","args":[0,"x"]}"#;
@@ -1755,6 +1865,7 @@ mod tests {
             input.replace("soundcloud:probe", "node:exec"),
             input.replace("soundcloud:probe", "history:list"),
             input.replace("soundcloud:probe", "desktop:get"),
+            input.replace("soundcloud:probe", PERFORMANCE_CHANNEL),
             input.replace(r#""id":9,"#, r#""id":9,"trusted":true,"#),
             input.replace(r#"[0,"x"]"#, "{}"),
             input.replace("[0,", "[0,\n"),

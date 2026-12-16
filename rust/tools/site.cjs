@@ -85,6 +85,10 @@ function adaptWaveScript(script, quiet) {
     }`],
         ['"quiet":' + JSON.stringify(quiet), '"quiet":options'],
         ['"resume":false', '"language":language,"resume":typeof scResumePlayback === "function" && scResumePlayback()'],
+        [', installPlaybackPage, installPlaybackRecovery);',
+            `, installPlaybackPage, installPlaybackRecovery,
+       typeof scSubscribeWindowHidden === 'function' && typeof scIsWindowHidden === 'function'
+           ? { hidden: scIsWindowHidden, subscribe: scSubscribeWindowHidden } : undefined);`],
         ["const T = config.texts[host.__scSiteTranslation?.language === 'ru' ? 'ru' : 'en'];", 'const T = config.texts[config.language];'],
         ["kind: 'moment', title: typeof card.title === 'string' ? card.title : '', sub: typeof card.sub === 'string' ? card.sub : '',",
             `kind: 'moment', title: scCachedMomentLabel(T, entry.day, entry.slot),

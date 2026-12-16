@@ -87,7 +87,7 @@ function fixture(t, { markup = player, qa = false, snapshot = null, mountFailure
     };
     window.eval(`const VOLNA_QA = ${qa}; const VOLNA_HTML = '', VOLNA_CSS = '';
         const createQueue = () => window.fakeQueue, mountPlayer = window.fakeMount;
-        ${script}; window.bindMode = scBindLibraryMode;`);
+        ${script}; window.bindMode = scBindLibraryMode; window.setWindowHidden = scSetWindowHidden;`);
     const wake = () => window.navigation.dispatchEvent(new window.Event('currententrychange'));
     return {
         window, q, deck, requests, queueLog, wake, api: window.__volnaPlayer,
@@ -112,6 +112,38 @@ const snapshot = Object.freeze({
         { id: 22, title: 'Second', artist: 'Artist', path: '/artist/second', duration: 200, cover: '', waveform: '' },
         { id: 23, title: 'Never expose this', artist: 'Do not show', path: '', duration: 300, cover: '', waveform: '' },
     ]),
+});
+
+test('a playback wake keeps the player panel and its sampling stopped until the window returns', t => {
+    const { window, q, state, wake, advance, runTimers, queueLog } = fixture(t, { snapshot });
+    let hidden = false;
+    Object.defineProperty(window.document, 'hidden', { get: () => hidden });
+    const visibility = value => {
+        hidden = value;
+        window.document.dispatchEvent(new window.Event('visibilitychange'));
+    };
+    window.fakeQueue.position = () => null;
+    q('.playControls__play').classList.add('playing');
+    wake();
+    const clock = q('.playbackTimeline__timePassed span');
+    clock.textContent = '0:01';
+    advance(1000);
+    assert.equal(state().playing, true);
+
+    window.setWindowHidden(true);
+    assert.equal(q('#volna-player').hidden, true);
+    const reads = queueLog.length;
+    visibility(true);
+    visibility(false);
+    runTimers(1000);
+    assert.equal(state().visible, false);
+    assert.equal(queueLog.length, reads);
+
+    clock.textContent = '0:02';
+    window.setWindowHidden(false);
+    assert.equal(q('#volna-player').hidden, false);
+    assert.equal(state().playing, true);
+    assert.ok(queueLog.length > reads);
 });
 
 test('ordinary empty page exposes diagnostics only and no player switch', t => {

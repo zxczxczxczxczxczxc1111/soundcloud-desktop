@@ -7,12 +7,27 @@ function scBindLibraryMode(source) {
     scLibraryModeChanged();
 }
 
+// WebView может ненадолго проснуться для плеера, пока само окно ещё скрыто.
+let scWindowHidden = false;
+const scWindowHiddenListeners = new Set();
+const scIsWindowHidden = () => scWindowHidden;
+function scSubscribeWindowHidden(listener) {
+    scWindowHiddenListeners.add(listener);
+    return () => scWindowHiddenListeners.delete(listener);
+}
+function scSetWindowHidden(hidden) {
+    if (typeof hidden !== 'boolean' || scWindowHidden === hidden) return;
+    scWindowHidden = hidden;
+    for (const listener of scWindowHiddenListeners) listener();
+}
+
 (() => {
     'use strict';
 
     const origin = 'https://soundcloud.com';
     if (window.top !== window || location.origin !== origin || window.__volnaPlayer) return;
 
+    const windowHidden = () => document.hidden || scIsWindowHidden();
     const restricted = new Set(('account activate auth authorize callback connect embed login logout messages notifications oauth oauth2 password recover register reset settings signin sign-in signup sign-up upload verify widgets').split(' '));
     const queue = createQueue();
     const qa = VOLNA_QA === true;
@@ -620,7 +635,7 @@ function scBindLibraryMode(source) {
                 destroyPanel();
                 queueAt = -Infinity;
             }
-            if (!body || document.hidden || performance.now() < retryAfter) {
+            if (!body || windowHidden() || performance.now() < retryAfter) {
                 hidePanel();
                 return;
             }
@@ -653,20 +668,20 @@ function scBindLibraryMode(source) {
     function wake() {
         clearTimeout(timer);
         refresh();
-        if (suspended || document.hidden) return;
+        if (suspended || windowHidden()) return;
         timer = ordinaryPage()
             ? setTimeout(wake, state.playing || state.starting ? 190 : 450)
             : setTimeout(waitForMusicPage, 750);
     }
 
     function waitForMusicPage() {
-        if (suspended || document.hidden) return;
+        if (suspended || windowHidden()) return;
         if (ordinaryPage()) wake();
         else timer = setTimeout(waitForMusicPage, 750);
     }
 
     function dispatch(flag, invoke, queueCommand = false) {
-        if (!state.visible || !state.can[flag] || !state.id || !ordinaryPage() || document.hidden) return false;
+        if (!state.visible || !state.can[flag] || !state.id || !ordinaryPage() || windowHidden()) return false;
         const sensitive = document.activeElement?.closest(protectedDialog +
             ', input[type="password"], input[type="email"], input[autocomplete~="username"], input[autocomplete~="one-time-code"]');
         if (sensitive) return false;
@@ -755,7 +770,7 @@ function scBindLibraryMode(source) {
         }),
         cycleRepeat: () => dispatch('repeat', site => click(site.repeat)),
         matchesQueue(id) {
-            if (!state.visible || !state.can.queue || !ordinaryPage() || document.hidden || !pathOf(queueById.get(id))) return false;
+            if (!state.visible || !state.can.queue || !ordinaryPage() || windowHidden() || !pathOf(queueById.get(id))) return false;
             const site = player();
             return !site.blocked && !!site.root && identity === publishedPath && route() === publishedRoute && queue.matches(id);
         },
@@ -784,6 +799,7 @@ function scBindLibraryMode(source) {
     }
     document.addEventListener('DOMContentLoaded', wake, { once: true });
     document.addEventListener('visibilitychange', wake);
+    const unsubscribeWindowHidden = scSubscribeWindowHidden(wake);
     window.navigation?.addEventListener('currententrychange', wake);
     window.addEventListener('popstate', wake);
     window.addEventListener('pageshow', () => { suspended = false; wake(); });
@@ -793,6 +809,7 @@ function scBindLibraryMode(source) {
         hidePanel();
         applyTheme(false);
         if (!event.persisted) {
+            unsubscribeWindowHidden();
             destroyPanel();
             queue.dispose();
         }
