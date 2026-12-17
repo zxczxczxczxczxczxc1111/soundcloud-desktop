@@ -15,7 +15,7 @@ const buildSite = require('../tools/site.cjs');
 const buildPanels = require('../tools/panels.cjs');
 
 function installFixture(input) {
-    const { lang, cache, restored, day = 14, hour = 21, user = 77, profile = 'fixture',
+    const { lang, cache, restored, day = 14, hour = 21, user = 77, profile = 'fixture', libraryPick = ['likes'],
         waveImport = {}, local = {}, localOwner = 0, holdIdentity = false, holdImport = [], rejectImport = [] } = {
         ...input, ...window.volnaFixtureDefaults,
     };
@@ -40,7 +40,7 @@ function installFixture(input) {
         permalink_url: 'https://soundcloud.com/fixture/track-' + (i + 1),
     }));
     const calls = [], held = new Map(), reads = [];
-    const fixture = window.fixture = { calls, tracks, changed: 0, history: [], reads, waveImport, holdIdentity };
+    const fixture = window.fixture = { calls, tracks, changed: 0, desktop: [], history: [], reads, waveImport, holdIdentity };
     fixture.advanceHours = hours => { at += hours * 3600000; };
     fixture.setAccount = (id, name) => {
         fixture.account = id ? { id, permalink: name, username: 'Fixture listener ' + id } : null;
@@ -71,7 +71,9 @@ function installFixture(input) {
     const bridge = new EventTarget();
     window.chrome = { webview: bridge };
     bridge.postMessage = raw => {
-        const { desktop, id, channel, user: requestUser, args, value: historyValue } = JSON.parse(raw);
+        const message = JSON.parse(raw);
+        const { desktop, id, channel, user: requestUser, args, value: historyValue } = message;
+        if (desktop === 'state' || desktop === 'playbackModes') fixture.desktop.push(message);
         if (desktop === 'historyResult') window.fixture.history.push({ id, value: historyValue });
         if (!id || !channel) return;
         calls.push({ channel, args, user: requestUser });
@@ -93,7 +95,7 @@ function installFixture(input) {
             'soundcloud:library:saveCatalog': true,
             'soundcloud:library:saveSession': true,
             'soundcloud:radar:state': {},
-            'soundcloud:wave-library:load': { mode: 'order', pick: { 77: ['likes'] } },
+            'soundcloud:wave-library:load': { mode: 'order', pick: { 77: libraryPick } },
             'soundcloud:wave-library:save': true,
             'soundcloud:library:loadSession': restored ? {
                 version: 1, index: 0, items: [{ track: tracks[0], wave: true }, { track: tracks[1], wave: true }], position: 0,
@@ -195,10 +197,17 @@ function fixtureHtml(source, config) {
 <style>body{margin:0;background:#121212;color:#eee;font:14px Arial,sans-serif}.l-content{max-width:1180px;margin:auto;padding:20px}header{padding:12px 20px}</style>
 <header><span id="stock-nav"></span> <span class="header__userNav" id="fixture-auth"></span></header>
 <main class="l-content"><div class="modular-home-mixed-selection"></div></main>
+${config.pausedTrack ? `<div class="playControls"><a class="playbackSoundBadge__titleLink" href="/fixture/track-1">Track 1</a>
+<button class="playControls__play"></button><button class="shuffleControl"></button><button class="repeatControl"></button></div>` : ''}
 <script>(${installFixture})(${JSON.stringify(config)})</script>
 <script>(()=>{const VOLNA_QA=true,SC_NONCE='test'; const SC_PLAYER_LANG=${JSON.stringify(config.lang)};
 function scBindLibraryMode(mode){window.fixture.mode=mode}
-function scLibraryModeChanged(){window.fixture.changed++}
+function scReportLibraryMode(){
+    const mode = window.fixture.mode?.read() ?? null;
+    if (mode === (window.fixture.lastMode ?? null)) return;
+    window.fixture.lastMode = mode;
+    window.fixture.changed++;
+}
 let fixtureWindowHidden = false;
 const fixtureVisibilityListeners = new Set();
 const scIsWindowHidden = () => fixtureWindowHidden;
@@ -212,6 +221,7 @@ function scSetWindowHidden(value) {
     for (const listener of fixtureVisibilityListeners) listener();
 }
 ${resume}
+${config.pausedTrack ? "const scReadPlaybackModes = () => ({ track: '/fixture/track-1', shuffle:'off', repeat:'off' });" : ''}
 ${escapeScript(source)}
 window.fixture.setLanguage = value => scChangeSetting('siteLanguage', value);
 window.fixture.setWindowHidden = value => scControl('windowHidden', value);
@@ -415,6 +425,7 @@ test('переключатель режима доступен только дл
     assert.equal(window.fixture.player.isPlaying(), true);
     assert.equal(window.sessionStorage.getItem('soundcloud.desktop.resume'), null);
     assert.equal(mode.cycle('shuffle'), false);
+    const initialNotifications = window.fixture.changed;
     window.history.pushState(null, '', '/fixture');
     window.dispatchEvent(new window.Event('popstate'));
     await until(() => !window.document.getElementById('sc-wave'));
@@ -424,12 +435,75 @@ test('переключатель режима доступен только дл
     assert.equal(mode.read(), 'smart');
     assert.equal(mode.cycle('smart'), true);
     assert.equal(mode.read(), 'order');
-    assert.equal(window.fixture.changed, 3);
+    assert.equal(window.fixture.changed, initialNotifications + 3);
     await until(() => window.fixture.calls.filter(call => call.channel === 'soundcloud:wave-library:save').length === 3);
     await until(() => window.fixture.calls.some(call => call.channel === 'soundcloud:library:saveSession'));
     window.__disposeWave();
     assert.equal(mode.read(), null);
     assert.equal(mode.cycle('order'), false);
+});
+
+test('режим «Моей музыки» возвращается после последнего отказа и подтверждается после повтора', async t => {
+    const window = setup(t, { lang: 'en', cache: true, restored: true, libraryPick: ['playlist:41'] });
+    const { fixture } = window;
+    const mode = await until(() => fixture.mode?.read() === 'order' && fixture.mode);
+    fixture.player.pauseCurrent();
+    fixture.setWindowHidden(true);
+    const requests = [];
+    fixture.endpoint = name => name === 'playlist' ? new Promise(resolve => requests.push(resolve)) : undefined;
+    const before = fixture.changed;
+    assert(mode.cycle('order'));
+    await until(() => requests.length === 1);
+    assert.equal(fixture.lastMode, 'shuffle');
+    assert(mode.cycle('shuffle'));
+    await until(() => requests.length === 2);
+    assert.equal(fixture.lastMode, 'smart');
+
+    requests[0]({ body: {} });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fixture.lastMode, 'smart');
+    assert.equal(fixture.changed, before + 2);
+
+    requests[1]({ body: {} });
+    await until(() => fixture.lastMode === 'order');
+    assert.equal(fixture.changed, before + 3);
+    assert(mode.cycle('order'));
+    await until(() => requests.length === 3);
+    requests[2]({ body: { title: 'Fixture list', tracks: fixture.tracks } });
+    await until(() => fixture.calls.some(call => call.channel === 'soundcloud:library:saveSession' && call.args[1]?.seed?.library?.mode === 'shuffle'));
+    assert.equal(mode.read(), 'shuffle');
+    assert.equal(fixture.lastMode, 'shuffle');
+    assert.equal(fixture.changed, before + 4);
+});
+
+test('подтверждение того же профиля получает свежий трек на паузе, смена профиля отзывает старый снимок', async t => {
+    for (const switched of [false, true]) {
+        const window = setup(t, { lang: 'en', holdIdentity: true, pausedTrack: true });
+        const { fixture } = window;
+        const track = 'https://soundcloud.com/fixture/track-1';
+        const snapshots = user => fixture.desktop.filter(message => message.desktop === 'state' && message.user === user);
+        await until(() => fixture.releaseIdentity && snapshots(0).some(message => message.track?.url === track));
+        assert(!fixture.desktop.some(message => message.desktop === 'playbackModes' && message.shuffle));
+        const releaseOld = fixture.releaseIdentity;
+        if (switched) {
+            fixture.setAccount(84, 'another');
+            await until(() => fixture.releaseIdentity !== releaseOld);
+        }
+        fixture.releaseIdentity();
+        const owner = switched ? 84 : 77;
+        await until(() => snapshots(owner).length);
+        if (switched) {
+            assert(snapshots(owner).every(message => message.track === null));
+            assert(!fixture.desktop.some(message => message.desktop === 'playbackModes' && message.user === owner));
+            releaseOld();
+        } else {
+            assert.deepEqual(Array.from(snapshots(owner), message => message.track?.url), [track]);
+            assert.equal(snapshots(owner)[0].track.isPlaying, false);
+            assert.equal(fixture.desktop.filter(message => message.desktop === 'playbackModes' && message.user === owner &&
+                message.track === track && message.shuffle === 'off' && message.repeat === 'off').length, 1);
+        }
+        assert.equal(fixture.player.isPlaying(), false);
+    }
 });
 
 test('история добавляет в оба положения очереди без смены трека, позиции и режима', async t => {

@@ -141,13 +141,10 @@ impl WindowIntegration {
         }
     }
 
-    pub fn update(&self, mut update: TaskbarState) {
+    pub fn update(&self, update: TaskbarState) {
         let Some(state) = self.0.as_ref().filter(|state| state.live.get()) else {
             return;
         };
-        if state.mode == WindowMode::Guest {
-            update.can_like = false;
-        }
         state.pending_update.replace(Some(update));
         state.schedule_taskbar(false);
     }

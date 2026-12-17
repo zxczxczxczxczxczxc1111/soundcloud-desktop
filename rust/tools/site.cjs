@@ -129,16 +129,11 @@ function adaptWaveScript(script, quiet) {
         `if (next === myMusic.mode && (!playingLibrary() || core.seed()?.library?.mode === next || rebuilding))
             return;
         myMusic = { mode: next, pick: myMusic.pick };`],
-        [`else if (libraryListOpen)
-            void ensureLibraryPlan(false);
-        render();
-    }
-    const sourceName`, `else if (libraryListOpen)
-            void ensureLibraryPlan(false);
-        if (typeof scLibraryModeChanged === 'function') scLibraryModeChanged();
-        render();
-    }
-    const sourceName`],
+        ['function render(rowsAt, libraryAt) {', `function render(rowsAt, libraryAt) {
+        if (typeof scReportLibraryMode === 'function') scReportLibraryMode();`],
+        ['disposed = true;\n        dispatcher.dispose();', `disposed = true;
+        if (typeof scReportLibraryMode === 'function') scReportLibraryMode();
+        dispatcher.dispose();`],
         ['function playingLibrary() {', `if (typeof scBindLibraryMode === 'function') {
         const nextMode = Object.freeze({ order: 'shuffle', shuffle: 'smart', smart: 'order' });
         const read = () => {
@@ -304,6 +299,10 @@ module.exports = function buildSite({ legacy, source }) {
     const { executePageCommand } = requireLegacy('./services/playbackController.js');
     const { installMediaControls } = requireLegacy('./services/mediaControls.js');
     const { installAudioMonitor } = requireLegacy('./services/audioMonitorService.js');
+    const audio = once(once(installAudioMonitor.toString(), 'function installAudioMonitor()',
+        'function installAudioMonitor(onSnapshot)'), 'host.__soundCloudMonitor = { dispose };',
+        `host.__soundCloudMonitor = { dispose };
+    onSnapshot(() => { bind(); return read(); });`);
     const waveMarker = { edges: false, crossfade: 65111 };
     const wave = adaptWaveScript(waveScript(false, waveMarker), waveMarker);
     const timeout = compiledModule(legacyText('utils/withTimeout.js'), 'exports');
@@ -325,7 +324,7 @@ const scLegacySite = (() => {
         requires: (${siteRequires}),
         playback: (${executePageCommand}),
         media: (${installMediaControls}),
-        audio: (${installAudioMonitor}),
+        audio: (${audio}),
         makeApi(ipcRenderer) {
             const ${electronName.text} = { ipcRenderer };
             return ${apiObject.getText(preload)};

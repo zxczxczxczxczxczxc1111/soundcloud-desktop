@@ -236,11 +236,7 @@ unsafe fn add_icon(hwnd: HWND) {
     if icon.hIcon.is_null() {
         return;
     }
-    for (out, unit) in icon
-        .szTip
-        .iter_mut()
-        .zip("SoundCloud Desktop".encode_utf16())
-    {
+    for (out, unit) in icon.szTip.iter_mut().zip("SoundCloud".encode_utf16()) {
         *out = unit;
     }
     if Shell_NotifyIconW(NIM_ADD, &icon) != 0 {

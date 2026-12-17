@@ -388,16 +388,16 @@ pub fn prompt(owner: isize, english: bool, deadline: Instant) -> bool {
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
             | TDF_CALLBACK_TIMER
             | TDF_POSITION_RELATIVE_TO_WINDOW,
-        pszWindowTitle: w!("SoundCloud Desktop"),
+        pszWindowTitle: w!("SoundCloud"),
         pszMainInstruction: if english {
             w!("The update is ready")
         } else {
             w!("Обновление готово")
         },
         pszContent: if english {
-            w!("SoundCloud Desktop will restart in five seconds. Choose Later to keep the app open.")
+            w!("SoundCloud will restart in five seconds. Choose Later to keep the app open.")
         } else {
-            w!("SoundCloud Desktop перезапустится через пять секунд. Нажми «Позже», чтобы оставить приложение открытым.")
+            w!("SoundCloud перезапустится через пять секунд. Нажми «Позже», чтобы оставить приложение открытым.")
         },
         pButtons: buttons.as_ptr(),
         cButtons: buttons.len() as u32,

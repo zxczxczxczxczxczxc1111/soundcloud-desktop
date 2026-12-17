@@ -17,7 +17,7 @@ function fixture() {
             addEventListener(name, fn) { handlers[name] = fn; }
         } },
         location: new URL('https://soundcloud.com/discover'), document: { querySelector: () => null },
-        crypto, URL, URLSearchParams, TextEncoder, setTimeout, clearTimeout, SC_NONCE: 'test',
+        crypto, URL, URLSearchParams, TextEncoder, performance, queueMicrotask, setTimeout, clearTimeout, SC_NONCE: 'test',
         navigator: { userActivation: { isActive: true } }, scSettings: () => ({ siteLanguage: 'ru' }),
         addEventListener(name, fn) { handlers[name] = fn; },
         scUser: async () => active, scMatchesOwner: user => active === user, scOpenPanel: key => signal.push(key)
@@ -242,23 +242,43 @@ test('переполненная очередь повторяет тот же �
 test('обложка привязана к треку, повторно передаётся при навигации и очищается при смене аккаунта', () => {
     const f = fixture();
     const images = [];
-    f.ctx.Image = class { constructor() { images.push(this); } };
+    const draws = [];
+    f.ctx.Image = class {
+        naturalWidth = 340;
+        naturalHeight = 300;
+        constructor() { images.push(this); }
+    };
     f.ctx.btoa = btoa;
-    f.ctx.document.createElement = () => ({ getContext: () => ({ drawImage() {},
-        getImageData: () => ({ data: new Uint8Array(64 * 64 * 4) }) }) });
+    f.ctx.document.createElement = () => ({ getContext: () => ({ drawImage(...args) { draws.push(args); },
+        getImageData: (x, y, w, h) => ({ data: new Uint8Array(w * h * 4).fill(93) }) }) });
     for (const id of ['one', 'two']) {
         f.ctx.document.querySelector = () => ({ getAttribute: () => '/artist/' + id, closest: () => ({ matches: () => false }) });
         f.ctx.scPlaybackUpdate(11, 'soundcloud:track-update', {
-            url: 'https://soundcloud.com/artist/' + id, artwork: 'https://i1.sndcdn.com/' + id + '.jpg'
+            url: 'https://soundcloud.com/artist/' + id, artwork: 'https://i1.sndcdn.com/' + id + '-large.jpg'
         });
     }
     images[0].onload();
+    images[0].onerror();
+    assert.equal(images[0].src, 'https://i1.sndcdn.com/one-t300x300.jpg');
     assert.equal(f.requests.at(-1).desktop, 'state');
+    assert.equal(images[1].src, 'https://i1.sndcdn.com/two-t300x300.jpg');
+    images[1].onerror();
+    assert.equal(images[1].src, 'https://i1.sndcdn.com/two-large.jpg');
+    assert.equal(images[1].onerror, null);
     images[1].onload();
     const expected = f.requests.at(-1);
     assert.equal(expected.desktop, 'cover');
     assert.equal(expected.track, 'https://soundcloud.com/artist/two');
-    assert.equal(atob(expected.pixels).length, 16384);
+    assert.equal(expected.artwork, images[1].src);
+    assert.deepEqual(draws, [[images[1], 20, 0, 300, 300, 0, 0, 256, 256]]);
+    assert.deepEqual(Buffer.from(expected.pixels, 'base64'), Buffer.alloc(256 * 256 * 4, 93));
+    f.ctx.scPlaybackUpdate(11, 'soundcloud:track-update', {
+        url: 'https://soundcloud.com/artist/two', artwork: expected.artwork, elapsed: '0:07', isPlaying: true
+    });
+    assert.equal(f.requests.at(-1).desktop, 'state');
+    assert.equal(f.requests.at(-1).track.elapsed, '0:07');
+    assert.equal(images.length, 2);
+    assert.equal(f.requests.filter(message => message.desktop === 'cover').length, 1);
     f.ctx.scPublishState(11, true);
     assert.deepEqual(f.requests.at(-1), expected);
     assert.equal(images.length, 2);
@@ -424,24 +444,32 @@ test('команда локального окна не открывает си�
     assert.deepEqual(paths, ['/artist']);
 });
 
-test('кнопка лайка в Windows сверяет именно показанную запись, в QA она отключена', () => {
+test('кнопки режимов принимают только текущий снимок, проверенного владельца и ключ окна', () => {
     const f = fixture();
     const calls = [];
     const track = { url: 'https://soundcloud.com/artist/song', title: 'Песня' };
     const link = { getAttribute: () => '/artist/song', closest: () => ({ matches: () => false }) };
     f.ctx.document.querySelector = s => s.startsWith('.playControls') ? link : null;
-    f.ctx.scLegacySite = { playback: command => calls.push(command) };
+    f.ctx.scReadPlaybackModes = () => ({ track: '/artist/song', shuffle: 'on', repeat: null });
+    f.ctx.scApplyPlaybackMode = (...args) => { calls.push(args); return true; };
+    f.ctx.scMatchesPlaybackOwner = f.ctx.scMatchesOwner;
     f.ctx.scPlaybackUpdate(11, 'soundcloud:track-update', track);
-    const send = url => f.ctx.__scDesktop.control('like', url, 'test');
-    f.ctx.VOLNA_QA = true;
-    send(track.url);
-    f.ctx.VOLNA_QA = false;
-    send(null);
-    send('https://soundcloud.com/artist/other');
+    const snapshot = f.requests.find(({ desktop }) => desktop === 'playbackModes');
+    const data = { user: snapshot.user, track: snapshot.track, token: snapshot.token, shuffle: snapshot.shuffle };
+    const send = (payload, command = 'shuffle', nonce = 'test') => f.ctx.__scDesktop.control(command, payload, nonce);
+    assert(!send(null));
+    assert(!send({ ...data, track: 'https://soundcloud.com/artist/other' }));
+    assert(!send({ ...data, token: 'old' }));
+    assert(!send({ ...data, shuffle: 'off' }));
+    assert(!send(data, 'repeat'));
+    assert(!send(data, 'like'));
+    assert(!send(data, 'shuffle', 'wrong'));
+    f.switchUser(9);
+    assert(!send(data));
     assert.deepEqual(calls, []);
-    send(track.url);
-    send(track.url);
-    assert.deepEqual(calls, ['like']);
+    f.switchUser(11);
+    assert(send(data));
+    assert.deepEqual(calls, [['shuffle', '/artist/song', 'on']]);
 });
 
 test('только явная проверка текущего профиля несёт номер запроса панели', async () => {

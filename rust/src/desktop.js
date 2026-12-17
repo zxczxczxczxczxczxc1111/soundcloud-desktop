@@ -186,6 +186,7 @@ let scLastState = '';
 let scLastPlayback = 0;
 let scOwner = 0;
 let scThumbnail;
+const scThumbnailSide = 256;
 
 // Подтверждение действует только на ближайшую перезагрузку этой вкладки.
 // Повторное открытие приложения и смена пользователя не запускают музыку.
@@ -230,16 +231,24 @@ function scTaskbarCover(user, track, force) {
     image.onload = () => {
         if (request !== scThumbnail || !scAllowed()) return;
         try {
+            const side = Math.min(image.naturalWidth, image.naturalHeight);
+            if (!side) return;
             const canvas = document.createElement('canvas');
-            canvas.width = canvas.height = 64;
+            canvas.width = canvas.height = scThumbnailSide;
             const ctx = canvas.getContext('2d');
-            ctx.drawImage(image, 0, 0, 64, 64);
-            const pixels = btoa(String.fromCharCode(...ctx.getImageData(0, 0, 64, 64).data));
+            ctx.drawImage(image, (image.naturalWidth - side) / 2, (image.naturalHeight - side) / 2,
+                side, side, 0, 0, scThumbnailSide, scThumbnailSide);
+            const rgba = ctx.getImageData(0, 0, scThumbnailSide, scThumbnailSide).data;
+            let binary = '';
+            for (let offset = 0; offset < rgba.length; offset += 8192) {
+                binary += String.fromCharCode(...rgba.subarray(offset, offset + 8192));
+            }
+            const pixels = btoa(binary);
             request.message = scStringify({ __proto__: null, nonce: SC_NONCE, desktop: 'cover', user, track: track.url, artwork: url, pixels });
             scSend(request.message);
         } catch { console.warn('Обложка для панели задач недоступна'); }
     };
-    const sharper = url.replace(/-t(?:20x20|50x50|60x60)(?=\.(?:png|jpe?g|webp)$)/i, '-large');
+    const sharper = url.replace(/-(?:large|small|tiny|mini|badge|crop|t(?:20x20|50x50|60x60|67x67|100x100|120x120|200x200))(?=\.(?:png|jpe?g|webp)$)/i, '-t300x300');
     image.onerror = () => {
         if (request !== scThumbnail) return;
         image.onerror = null;
@@ -262,10 +271,16 @@ function scPublishState(owner, force = false, sync) {
         scSend(state);
         scTaskbarCover(owner, scTrack, force);
     }
+    if (force || scModeSnapshot?.user !== owner || scModeSnapshot?.track !== scTrack?.url ||
+        scModeSnapshot?.page !== location.href || scModeSnapshot?.route !== scHistoryRoute) scPublishPlaybackModes(force);
 }
 
 function scPlaybackUpdate(owner, channel, data) {
-    if (owner !== scOwner) scPublishState(owner);
+    const ownerChanged = owner !== scOwner;
+    if (ownerChanged) {
+        scOwner = owner;
+        scTrack = scMeta = null;
+    }
     if (channel === 'soundcloud:track-meta') {
         const url = scMusicUrl(data?.url, true);
         scMeta = url ? { url, id: scCount(data.id), artist: scLabel(data.artist), genre: scLabel(data.genre),
@@ -280,7 +295,7 @@ function scPlaybackUpdate(owner, channel, data) {
         const next = safe ? { url, title: scLabel(data.title), author: scLabel(data.author), artwork: scArt(data.artwork),
             isPlaying: data.isPlaying === true, isLiked: data.isLiked === true, elapsed: scClock(data.elapsed),
             duration: scClock(data.duration), artistUrl: scMusicUrl(data.artistUrl, false) } : null;
-        const instant = next?.url !== scTrack?.url || next?.isPlaying !== scTrack?.isPlaying || next?.isLiked !== scTrack?.isLiked;
+        const instant = ownerChanged || next?.url !== scTrack?.url || next?.isPlaying !== scTrack?.isPlaying || next?.isLiked !== scTrack?.isLiked;
         scTrack = next;
         if (!instant && Date.now() - scLastPlayback < 1000) return;
         scLastPlayback = Date.now();
@@ -290,8 +305,61 @@ function scPlaybackUpdate(owner, channel, data) {
 
 let scHistoryEnqueue;
 let scHistoryRoute = 0;
-const scHistoryRouteChanged = () => { scHistoryRoute++; };
+const scHistoryRouteChanged = () => {
+    scHistoryRoute++;
+    queueMicrotask(() => scPublishPlaybackModes());
+};
 window.navigation?.addEventListener('currententrychange', scHistoryRouteChanged);
+
+let scModeSnapshot;
+const scPendingModes = new Map();
+function scPublishPlaybackModes(force = false) {
+    if (!scSend || typeof scReadPlaybackModes !== 'function' || !scAllowed()) return;
+    const track = scTrack?.url;
+    if (!track) {
+        scModeSnapshot = undefined;
+        scPendingModes.clear();
+        return;
+    }
+    const user = scOwner, page = location.href, route = scHistoryRoute;
+    const ownerMatches = typeof scMatchesPlaybackOwner === 'function' && scMatchesPlaybackOwner(user);
+    if (user !== scOwner || track !== scTrack?.url || page !== location.href || route !== scHistoryRoute) return;
+    const live = ownerMatches ? scReadPlaybackModes() : null;
+    const matches = live?.track && new URL(track).pathname.toLowerCase() === live.track;
+    const shuffle = matches ? live.shuffle : null;
+    const repeat = matches ? live.repeat : null;
+    const before = scModeSnapshot;
+    const newContext = before?.page !== page || before.route !== route || before.track !== track || before.user !== user ||
+        (before.shuffle === null) !== (shuffle === null) || (before.repeat === null) !== (repeat === null);
+    if (!newContext && before.shuffle === shuffle && before.repeat === repeat && !force) return;
+    const token = newContext ? crypto.randomUUID() : before.token;
+    if (newContext || before.shuffle !== shuffle) scPendingModes.delete('shuffle');
+    if (newContext || before.repeat !== repeat) scPendingModes.delete('repeat');
+    scModeSnapshot = { user, track, page, route, token, shuffle, repeat };
+    scSend(scStringify({ __proto__: null, nonce: SC_NONCE, desktop: 'playbackModes', user, track, token, shuffle, repeat }));
+}
+
+function scCommandMode(name, data) {
+    const snapshot = scModeSnapshot;
+    const current = () => snapshot && snapshot === scModeSnapshot && snapshot.token === data?.token &&
+        snapshot.user === data.user && snapshot.track === data.track && snapshot[name] && snapshot[name] === data[name] && snapshot.user === scOwner &&
+        snapshot.track === scTrack?.url && snapshot.page === location.href && snapshot.route === scHistoryRoute;
+    if (!current() || typeof scMatchesPlaybackOwner !== 'function' || !scMatchesPlaybackOwner(snapshot.user) || !current() ||
+        typeof scApplyPlaybackMode !== 'function') return false;
+    const now = performance.now();
+    if (now - (scPendingModes.get(name) ?? -Infinity) < 500) return false;
+    try {
+        const accepted = scApplyPlaybackMode(name, new URL(snapshot.track).pathname.toLowerCase(), snapshot[name]);
+        // Пока сайт применяет клик, второй сигнал той же кнопки ещё несёт старое значение.
+        if (accepted && scModeSnapshot?.token === snapshot.token && scModeSnapshot[name] === snapshot[name]) {
+            scPendingModes.set(name, now);
+        }
+        return accepted;
+    } catch {
+        console.warn('Не удалось переключить режим воспроизведения');
+        return false;
+    }
+}
 
 function scBindHistoryQueue(enqueue) {
     scHistoryEnqueue = enqueue;
@@ -330,6 +398,7 @@ async function scHistoryQuery({ user, session, id, play, argument, queueAction }
 }
 
 let scLinkSequence = 0;
+if (typeof scWatchPlaybackModes === 'function') scWatchPlaybackModes(scPublishPlaybackModes);
 async function scOpenLink(path, owner, sequence) {
     const page = location.href;
     const current = () => sequence === scLinkSequence && scOwner === owner && scAllowed();
@@ -356,7 +425,6 @@ async function scOpenLink(path, owner, sequence) {
 }
 window.addEventListener('pointerdown', event => { if (event.isTrusted) scLinkSequence++; }, true);
 window.addEventListener('popstate', () => { scHistoryRouteChanged(); scLinkSequence++; }, true);
-let scLastLike = -Infinity;
 function scControl(command, data) {
     if (!scAllowed()) return false;
     if (command === 'windowHidden') {
@@ -397,13 +465,9 @@ function scControl(command, data) {
             return true;
         case 'navigate':
             return scCleanPath(data, false) && window.__scNavigate?.(data) === true;
-        case 'like': {
-            const link = document.querySelector('.playControls .playbackSoundBadge__titleLink');
-            if (VOLNA_QA || !scOwner || !scTrack || scMusicUrl(link?.getAttribute('href'), true) !== scTrack.url ||
-                !data || data !== scTrack.url || Date.now() - scLastLike < 750) return false;
-            scLastLike = Date.now();
-            return scLegacySite.playback('like');
-        }
+        case 'shuffle':
+        case 'repeat':
+            return scCommandMode(command, data);
         case 'resume':
             window.__scResume?.();
             scWakeAfterSleep?.();

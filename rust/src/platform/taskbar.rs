@@ -32,10 +32,24 @@ use windows_sys::{
     },
 };
 
-const FIRST_BUTTON: u32 = 0x5640;
-const COVER_SIDE: usize = 64;
-const COVER_BYTES: usize = COVER_SIDE * COVER_SIDE * 4;
-const CARD_GRAY: u8 = 0x18;
+use crate::{
+    site_state::{RepeatMode, ShuffleMode},
+    transport::{TASKBAR_COVER_BYTES as COVER_BYTES, TASKBAR_COVER_SIDE as COVER_SIDE},
+};
+
+const PREVIOUS_BUTTON: u32 = 0x5640;
+const TOGGLE_BUTTON: u32 = 0x5641;
+const NEXT_BUTTON: u32 = 0x5642;
+// 0x5643 used to be Like. A delayed click on it must have no effect.
+const SHUFFLE_BUTTON: u32 = 0x5644;
+const REPEAT_BUTTON: u32 = 0x5645;
+const BUTTON_IDS: [u32; 5] = [
+    SHUFFLE_BUTTON,
+    PREVIOUS_BUTTON,
+    TOGGLE_BUTTON,
+    NEXT_BUTTON,
+    REPEAT_BUTTON,
+];
 const SCROLL_PAUSE_MS: u64 = 1500;
 const HOVER_IDLE: Duration = Duration::from_millis(450);
 
@@ -44,12 +58,19 @@ pub enum TaskbarAction {
     Previous,
     Toggle,
     Next,
-    Like { revision: u64 },
+    Shuffle {
+        revision: u64,
+        expected: ShuffleMode,
+    },
+    Repeat {
+        revision: u64,
+        expected: RepeatMode,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct TaskbarState {
-    /// Assigned by the host for the current account and track. Zero disables liking.
+    /// Assigned by the host for the current player context. Zero disables mode changes.
     pub revision: u64,
     pub english: bool,
     pub reduce_motion: bool,
@@ -59,11 +80,11 @@ pub struct TaskbarState {
     pub time: f64,
     pub duration: f64,
     pub playing: bool,
-    pub liked: bool,
+    pub shuffle: Option<ShuffleMode>,
+    pub repeat: Option<RepeatMode>,
     pub can_play: bool,
     pub can_prev: bool,
     pub can_next: bool,
-    pub can_like: bool,
 }
 
 impl TaskbarState {
@@ -71,29 +92,39 @@ impl TaskbarState {
         self.cover.as_deref()?.try_into().ok()
     }
 
+    fn cover_changed(&self, next: &Self) -> bool {
+        match (&self.cover, &next.cover) {
+            (Some(current), Some(next)) if Arc::ptr_eq(current, next) => false,
+            _ => self.cover_pixels() != next.cover_pixels(),
+        }
+    }
+
     fn preview_changed(&self, next: &Self) -> bool {
         self.title != next.title
             || self.artist != next.artist
             || self.english != next.english
             || self.reduce_motion != next.reduce_motion
-            || self.playing != next.playing
             || self.time.floor() != next.time.floor()
             || self.duration.floor() != next.duration.floor()
-            || self.cover_pixels() != next.cover_pixels()
     }
 
     fn buttons(&self) -> Buttons {
+        let revision = self.revision;
         Buttons {
             playing: self.playing,
-            liked: self.liked,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
             english: self.english,
             actions: [
+                self.shuffle
+                    .filter(|_| revision != 0)
+                    .map(|expected| TaskbarAction::Shuffle { revision, expected }),
                 self.can_prev.then_some(TaskbarAction::Previous),
                 self.can_play.then_some(TaskbarAction::Toggle),
                 self.can_next.then_some(TaskbarAction::Next),
-                (self.can_like && self.revision != 0).then_some(TaskbarAction::Like {
-                    revision: self.revision,
-                }),
+                self.repeat
+                    .filter(|_| revision != 0)
+                    .map(|expected| TaskbarAction::Repeat { revision, expected }),
             ],
         }
     }
@@ -110,20 +141,18 @@ impl TaskbarState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Buttons {
     playing: bool,
-    liked: bool,
+    shuffle: Option<ShuffleMode>,
+    repeat: Option<RepeatMode>,
     english: bool,
-    actions: [Option<TaskbarAction>; 4],
+    actions: [Option<TaskbarAction>; BUTTON_IDS.len()],
 }
 
 impl Buttons {
     fn action(&self, id: u32) -> Option<TaskbarAction> {
-        self.actions
-            .get(id.checked_sub(FIRST_BUTTON)? as usize)
-            .copied()
-            .flatten()
+        self.actions[BUTTON_IDS.iter().position(|&button| button == id)?]
     }
 
-    fn labels(self) -> [&'static str; 4] {
+    fn labels(self) -> [&'static str; BUTTON_IDS.len()] {
         let previous = if self.english {
             "Previous track"
         } else {
@@ -140,20 +169,64 @@ impl Buttons {
             (false, true) => "На паузу",
             (false, false) => "Воспроизвести",
         };
-        let like = match (self.english, self.liked) {
-            (true, true) => "Unlike",
-            (true, false) => "Like",
-            (false, true) => "Убрать отметку «Нравится»",
-            (false, false) => "Нравится",
+        let shuffle = match self.shuffle {
+            Some(ShuffleMode::Smart) => (
+                "Smart shuffle. Play in order",
+                "Умное перемешивание. Играть по порядку",
+            ),
+            Some(ShuffleMode::Shuffle) => (
+                "Shuffle. Turn smart shuffle on",
+                "Перемешивание. Включить умное перемешивание",
+            ),
+            Some(ShuffleMode::Order) => (
+                "In order. Turn shuffle on",
+                "По порядку. Включить перемешивание",
+            ),
+            Some(ShuffleMode::On) => ("Turn shuffle off", "Выключить перемешивание"),
+            Some(ShuffleMode::Off) | None => ("Shuffle queue", "Перемешать очередь"),
         };
-        [previous, toggle, next, like]
+        let repeat = match self.repeat {
+            Some(RepeatMode::One) => ("Repeat track", "Повтор трека"),
+            Some(RepeatMode::All) => ("Repeat queue", "Повтор очереди"),
+            Some(RepeatMode::Off) | None => ("Repeat off", "Повтор выключен"),
+        };
+        let localized = |(en, ru)| if self.english { en } else { ru };
+        [
+            localized(shuffle),
+            previous,
+            toggle,
+            next,
+            localized(repeat),
+        ]
+    }
+
+    fn glyphs(self) -> [Glyph; BUTTON_IDS.len()] {
+        [
+            match self.shuffle {
+                Some(ShuffleMode::Smart) => Glyph::SmartShuffle,
+                Some(ShuffleMode::Shuffle | ShuffleMode::On) => Glyph::ShuffleOn,
+                _ => Glyph::ShuffleOff,
+            },
+            Glyph::Previous,
+            if self.playing {
+                Glyph::Pause
+            } else {
+                Glyph::Play
+            },
+            Glyph::Next,
+            match self.repeat {
+                Some(RepeatMode::One) => Glyph::RepeatOne,
+                Some(RepeatMode::All) => Glyph::RepeatAll,
+                _ => Glyph::RepeatOff,
+            },
+        ]
     }
 }
 
 pub(super) struct Taskbar {
     hwnd: HWND,
     state: TaskbarState,
-    icons: [HICON; 6],
+    icons: [HICON; Glyph::ALL.len()],
     icon_size: i32,
     explorer_window: HWND,
     shell: Option<ITaskbarList3>,
@@ -162,6 +235,7 @@ pub(super) struct Taskbar {
     invalidate_preview: bool,
     system_motion: bool,
     hover: Option<Hover>,
+    panorama: Option<Panorama>,
     preview: Option<CachedFrame>,
 }
 
@@ -198,7 +272,7 @@ impl Taskbar {
         Self {
             hwnd,
             state: TaskbarState::default(),
-            icons: [null_mut(); 6],
+            icons: [null_mut(); Glyph::ALL.len()],
             icon_size: 0,
             explorer_window: null_mut(),
             shell: None,
@@ -207,6 +281,7 @@ impl Taskbar {
             invalidate_preview: false,
             system_motion: false,
             hover: None,
+            panorama: None,
             preview: None,
         }
     }
@@ -224,10 +299,8 @@ impl Taskbar {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.clamp(16, 64);
         let new_icons = size != self.icon_size;
-        if new_icons {
-            self.free_icons();
-            self.icons = std::array::from_fn(|kind| icon(kind, size));
-            self.icon_size = size;
+        if new_icons && !self.load_icons(size) {
+            return false;
         }
         let motion = animations_enabled();
         if self.system_motion != motion {
@@ -249,6 +322,7 @@ impl Taskbar {
                 return true;
             }
             self.shell = None;
+            self.published = None;
         }
 
         let Ok(shell) = (unsafe {
@@ -279,11 +353,12 @@ impl Taskbar {
     }
 
     pub(super) fn update(&mut self, next: TaskbarState) {
-        let changed = self.state.preview_changed(&next);
-        if self.state.title != next.title
-            || self.state.artist != next.artist
-            || self.state.revision != next.revision
-        {
+        let cover_changed = self.state.cover_changed(&next);
+        if cover_changed {
+            self.panorama = None;
+        }
+        let changed = cover_changed || self.state.preview_changed(&next);
+        if self.state.title != next.title || self.state.artist != next.artist {
             self.hover = None;
         }
         self.state = next;
@@ -310,19 +385,14 @@ impl Taskbar {
         self.published?.action(wparam as u16 as u32)
     }
 
-    fn native_buttons(&self, buttons: Buttons) -> [THUMBBUTTON; 4] {
-        let kinds = [
-            0,
-            if buttons.playing { 2 } else { 1 },
-            3,
-            if buttons.liked { 5 } else { 4 },
-        ];
+    fn native_buttons(&self, buttons: Buttons) -> [THUMBBUTTON; BUTTON_IDS.len()] {
+        let glyphs = buttons.glyphs();
         let labels = buttons.labels();
         std::array::from_fn(|index| {
             let mut button = THUMBBUTTON {
                 dwMask: THB_ICON | THB_FLAGS | THB_TOOLTIP,
-                iId: FIRST_BUTTON + index as u32,
-                hIcon: ComIcon(self.icons[kinds[index]]),
+                iId: BUTTON_IDS[index],
+                hIcon: ComIcon(self.icons[glyphs[index] as usize]),
                 dwFlags: if buttons.actions[index].is_some() {
                     THBF_ENABLED
                 } else {
@@ -359,11 +429,21 @@ impl Taskbar {
                 || cached.height != height
                 || (cached.frame.moving && phase_key != cached.phase)
         }) {
+            if self
+                .panorama
+                .as_ref()
+                .is_none_or(|background| background.width != width || background.height != height)
+            {
+                self.panorama = Some(Panorama::new(width, height, self.state.cover_pixels())?);
+            }
             self.preview = Some(CachedFrame {
                 width,
                 height,
                 phase: phase_key,
-                frame: preview_bitmap(width, height, &self.state, scrolling, phase)?,
+                frame: self
+                    .panorama
+                    .as_ref()?
+                    .frame(&self.state, scrolling, phase)?,
             });
         }
         let frame = &self.preview.as_ref()?.frame;
@@ -430,7 +510,22 @@ impl Taskbar {
         }
     }
 
+    fn load_icons(&mut self, size: i32) -> bool {
+        if size == self.icon_size {
+            return true;
+        }
+        self.free_icons();
+        self.icons = Glyph::ALL.map(|glyph| icon(glyph, size));
+        if self.icons.iter().any(|handle| handle.is_null()) {
+            self.free_icons();
+            return false;
+        }
+        self.icon_size = size;
+        true
+    }
+
     fn free_icons(&mut self) {
+        self.icon_size = 0;
         for handle in &mut self.icons {
             if !handle.is_null() {
                 unsafe { DestroyIcon(*handle) };
@@ -557,38 +652,212 @@ impl Drop for BitmapDc {
     }
 }
 
-fn icon(kind: usize, side: i32) -> HICON {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Glyph {
+    ShuffleOff,
+    ShuffleOn,
+    SmartShuffle,
+    Previous,
+    Play,
+    Pause,
+    Next,
+    RepeatOff,
+    RepeatAll,
+    RepeatOne,
+}
+
+impl Glyph {
+    const ALL: [Self; 10] = [
+        Self::ShuffleOff,
+        Self::ShuffleOn,
+        Self::SmartShuffle,
+        Self::Previous,
+        Self::Play,
+        Self::Pause,
+        Self::Next,
+        Self::RepeatOff,
+        Self::RepeatAll,
+        Self::RepeatOne,
+    ];
+
+    fn sample(self, point: Point) -> Option<[u8; 3]> {
+        let (x, y) = point;
+        if matches!(self, Self::Play | Self::Pause) {
+            if (x - 12.0).powi(2) + (y - 12.0).powi(2) > 11.5f32.powi(2) {
+                return None;
+            }
+            let ink = ((x - 2.4) / 0.8, (y - 2.4) / 0.8);
+            let dark = match self {
+                Self::Play => rounded_triangle(ink, [(8.8, 5.8), (18.8, 12.0), (8.8, 18.2)]),
+                _ => [8.8, 15.2].into_iter().any(|center| {
+                    let dx = ((ink.0 - center).abs() - 0.8).max(0.0);
+                    let dy = ((ink.1 - 12.0).abs() - 6.0).max(0.0);
+                    dx * dx + dy * dy <= 1.0
+                }),
+            };
+            return Some(if dark { [0x12; 3] } else { [0xff; 3] });
+        }
+
+        let covered = match self {
+            Self::Previous | Self::Next => {
+                let point = if self == Self::Next {
+                    (24.0 - x, y)
+                } else {
+                    point
+                };
+                rounded_stroke(point, &[(6.0, 6.1), (6.0, 17.9)], 0.825)
+                    || rounded_triangle(point, [(19.1, 6.4), (9.9, 12.0), (19.1, 17.6)])
+            }
+            Self::ShuffleOff | Self::ShuffleOn => shuffle_shape(point, false),
+            Self::SmartShuffle => shuffle_shape(point, true),
+            Self::RepeatOff | Self::RepeatAll | Self::RepeatOne => {
+                repeat_shape(point)
+                    || (self == Self::RepeatOne
+                        && rounded_stroke(point, &[(10.7, 10.9), (12.2, 9.9), (12.2, 14.8)], 0.95))
+            }
+            Self::Play | Self::Pause => unreachable!(),
+        };
+        let active = matches!(
+            self,
+            Self::ShuffleOn | Self::SmartShuffle | Self::RepeatAll | Self::RepeatOne
+        );
+        covered.then_some(if active {
+            [0xff, 0x60, 0x12]
+        } else {
+            [0xd3; 3]
+        })
+    }
+}
+
+type Point = (f32, f32);
+
+fn rounded_stroke((x, y): Point, path: &[Point], radius: f32) -> bool {
+    path.windows(2).any(|line| {
+        let [(ax, ay), (bx, by)] = [line[0], line[1]];
+        let (dx, dy) = (bx - ax, by - ay);
+        let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        (x - ax - t * dx).powi(2) + (y - ay - t * dy).powi(2) <= radius * radius
+    })
+}
+
+fn polygon((x, y): Point, path: &[Point]) -> bool {
+    path.iter()
+        .copied()
+        .zip(path.iter().copied().cycle().skip(1))
+        .fold(false, |inside, ((ax, ay), (bx, by))| {
+            inside ^ ((ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax)
+        })
+}
+
+fn rounded_triangle(point: Point, triangle: [Point; 3]) -> bool {
+    polygon(point, &triangle)
+        || rounded_stroke(
+            point,
+            &[triangle[0], triangle[1], triangle[2], triangle[0]],
+            0.8,
+        )
+}
+
+// These paths are based on the 24 × 24 player icons. Short segments preserve the
+// curves while supersampling keeps the rounded strokes readable at 16 pixels.
+fn shuffle_shape((x, y): Point, smart: bool) -> bool {
+    let stroke = |path| rounded_stroke((x, y), path, 0.9);
+    if smart {
+        let star = [
+            (7.0, 0.7),
+            (8.3, 3.2),
+            (10.9, 4.3),
+            (8.3, 5.4),
+            (7.0, 8.0),
+            (5.7, 5.4),
+            (3.1, 4.3),
+            (5.7, 3.2),
+        ];
+        return polygon((x, y), &star)
+            || stroke(&[(2.0, 7.3), (4.0, 7.3), (5.7, 7.7), (7.2, 8.9), (8.4, 10.2)][..])
+            || stroke(&[
+                (2.0, 18.0),
+                (4.0, 18.0),
+                (5.8, 17.6),
+                (7.5, 16.3),
+                (9.1, 14.1),
+                (11.0, 11.3),
+            ])
+            || stroke(&[
+                (13.5, 7.8),
+                (14.8, 6.6),
+                (16.1, 6.1),
+                (17.0, 6.0),
+                (21.0, 6.0),
+            ])
+            || stroke(&[
+                (13.8, 15.3),
+                (15.1, 17.1),
+                (16.3, 17.8),
+                (17.8, 18.0),
+                (21.0, 18.0),
+            ])
+            || stroke(&[(18.0, 3.0), (21.0, 6.0), (18.0, 9.0)])
+            || stroke(&[(18.0, 15.0), (21.0, 18.0), (18.0, 21.0)]);
+    }
+    stroke(&[(3.0, 6.5), (5.3, 6.5), (6.7, 6.8), (8.0, 7.7), (9.5, 9.5)][..])
+        || stroke(&[
+            (3.0, 17.5),
+            (5.3, 17.5),
+            (7.1, 17.1),
+            (8.5, 15.9),
+            (10.0, 13.8),
+            (12.0, 10.7),
+        ])
+        || stroke(&[(14.0, 7.5), (15.3, 6.8), (17.0, 6.5), (21.0, 6.5)])
+        || stroke(&[(14.0, 15.5), (15.4, 16.9), (17.0, 17.5), (21.0, 17.5)])
+        || stroke(&[(18.0, 3.5), (21.0, 6.5), (18.0, 9.5)])
+        || stroke(&[(18.0, 14.5), (21.0, 17.5), (18.0, 20.5)])
+}
+
+fn repeat_shape((x, y): Point) -> bool {
+    let line = [
+        (3.3, 10.0),
+        (3.3, 8.6),
+        (3.6, 7.2),
+        (4.4, 6.0),
+        (5.6, 5.3),
+        (7.0, 5.0),
+        (19.0, 5.0),
+    ];
+    let arrow = [(16.0, 2.0), (19.0, 5.0), (16.0, 8.0)];
+    [(x, y), (24.0 - x, 24.0 - y)]
+        .into_iter()
+        .any(|point| rounded_stroke(point, &line, 0.9) || rounded_stroke(point, &arrow, 0.9))
+}
+
+fn icon(glyph: Glyph, side: i32) -> HICON {
     let Some(mut bitmap) = Bitmap::new(side, side) else {
         return null_mut();
     };
     let stride = (side as usize).div_ceil(16) * 2;
     let mut mask = vec![0xffu8; stride * side as usize];
-    let color = if kind == 5 {
-        [255, 85, 0]
-    } else {
-        [242, 242, 242]
-    };
+    let scale = 24.0 / side as f32;
     for (y, row) in bitmap
         .pixels(side, side)
         .chunks_exact_mut(side as usize)
         .enumerate()
     {
         for (x, pixel) in row.iter_mut().enumerate() {
-            let samples = (0..16)
-                .filter(|sample| {
-                    let x = (x as f32 + (sample % 4) as f32 * 0.25 + 0.125) / side as f32;
-                    let y = (y as f32 + (sample / 4) as f32 * 0.25 + 0.125) / side as f32;
-                    glyph(kind, x, y)
-                })
-                .count() as u32;
-            let convert = |channel: u8| (u32::from(channel) * samples / 16) as u8;
-            *pixel = u32::from_be_bytes([
-                convert(255),
-                convert(color[0]),
-                convert(color[1]),
-                convert(color[2]),
-            ]);
-            if samples > 0 {
+            let mut premultiplied = [0u32; 4];
+            for sample in 0..16 {
+                let sx = (x as f32 + (sample % 4) as f32 * 0.25 + 0.125) * scale;
+                let sy = (y as f32 + (sample / 4) as f32 * 0.25 + 0.125) * scale;
+                if let Some([r, g, b]) = glyph.sample((sx, sy)) {
+                    premultiplied[0] += 255;
+                    premultiplied[1] += u32::from(r);
+                    premultiplied[2] += u32::from(g);
+                    premultiplied[3] += u32::from(b);
+                }
+            }
+            *pixel = u32::from_be_bytes(premultiplied.map(|channel| ((channel + 8) / 16) as u8));
+            if premultiplied[0] != 0 {
                 mask[y * stride + x / 8] &= !(0x80 >> (x % 8));
             }
         }
@@ -606,28 +875,6 @@ fn icon(kind: usize, side: i32) -> HICON {
         });
         DeleteObject(mask);
         icon
-    }
-}
-
-fn glyph(kind: usize, x: f32, y: f32) -> bool {
-    let triangle = |x: f32, start: f32, end: f32| {
-        (start..=end).contains(&x) && (y - 0.5).abs() <= 0.29 * (end - x) / (end - start)
-    };
-    let solid_y = (0.25..=0.75).contains(&y);
-    match kind {
-        0 => glyph(3, 1.0 - x, y),
-        1 => triangle(x, 0.31, 0.79),
-        2 => solid_y && ((0.29..=0.43).contains(&x) || (0.57..=0.71).contains(&x)),
-        3 => triangle(x, 0.22, 0.66) || (solid_y && (0.68..=0.79).contains(&x)),
-        4 | 5 => {
-            let inside = |scale: f32| {
-                let x = (x - 0.5) * 3.2 * scale;
-                let y = (0.56 - y) * 3.2 * scale;
-                (x * x + y * y - 1.0).powi(3) - x * x * y.powi(3) <= 0.0
-            };
-            inside(1.0) && (kind == 5 || !inside(1.42))
-        }
-        _ => false,
     }
 }
 
@@ -650,15 +897,11 @@ struct Frame {
 }
 
 struct Card {
-    cover: RECT,
-    left: i32,
-    right: i32,
-    title: i32,
-    artist: i32,
-    clock: i32,
-    bar: RECT,
-    clock_top: i32,
-    radius: f32,
+    title: RECT,
+    artist: RECT,
+    title_size: i32,
+    artist_size: i32,
+    progress_top: i32,
 }
 
 impl Card {
@@ -666,30 +909,117 @@ impl Card {
         if !(96..=480).contains(&width) || !(30..=288).contains(&height) {
             return None;
         }
-        let pad = (width / 22).max(5).min(height / 5);
-        let gap = (width / 20).max(6);
-        let side = (height - 2 * pad).min(width * 37 / 100);
-        let top = (height - side) / 2;
-        let cover = rect(pad, top, pad + side, top + side);
-        let left = cover.right + gap;
-        let right = width - pad;
-        let title = ((width * 14 + 100) / 200).clamp(10, (side / 4).max(10));
-        let artist = (title * 4 / 5).max(8);
-        let clock = (title * 3 / 4).max(8);
-        let bar_height = (width / 82).max(2);
-        let bar = rect(left, cover.bottom - bar_height, right, cover.bottom);
-        let clock_top = bar.top - (width / 42).max(3) - clock;
-        let radius = (width as f32 * 0.031).min(side as f32 * 0.2);
+        let inset = ((width * 47 + 500) / 1000).clamp(5, 21);
+        let bottom = (inset + 2).min(height / 8).max(3);
+        let progress_top = height - (width / 145).clamp(1, 3);
+        let title_min = (width / 12).clamp(10, 15);
+        let artist_min = (width / 18).clamp(8, 10);
+        let title_size = ((width * 71 + 500) / 1000)
+            .clamp(title_min, 31)
+            .min(height / 3);
+        let artist_size = ((width * 42 + 500) / 1000)
+            .clamp(artist_min, 15)
+            .min(title_size * 4 / 5);
+        let artist_bottom = progress_top - bottom;
+        let artist_top = artist_bottom - artist_size - 2;
+        let title_bottom = artist_top - (width / 155).max(1);
+        let title_top = (title_bottom - title_size - title_size / 4).max(0);
         Some(Self {
-            cover,
-            left,
-            right,
-            title,
-            artist,
-            clock,
-            bar,
-            clock_top,
-            radius,
+            title: rect(inset, title_top, width - inset, title_bottom),
+            artist: rect(inset, artist_top, width - inset, artist_bottom),
+            title_size,
+            artist_size,
+            progress_top,
+        })
+    }
+}
+
+struct Panorama {
+    width: i32,
+    height: i32,
+    card: Card,
+    pixels: Vec<u32>,
+}
+
+impl Panorama {
+    fn new(width: i32, height: i32, cover: Option<&[u8; COVER_BYTES]>) -> Option<Self> {
+        let card = Card::new(width, height)?;
+        let mut pixels = vec![0; (width * height) as usize];
+        draw_cover(&mut pixels, width, height, card.title.top, cover);
+        Some(Self {
+            width,
+            height,
+            card,
+            pixels,
+        })
+    }
+
+    fn frame(&self, state: &TaskbarState, motion: bool, phase: u64) -> Option<Frame> {
+        let card = &self.card;
+        let (width, height) = (self.width, self.height);
+        let mut bitmap = Bitmap::new(width, height)?;
+        bitmap.pixels(width, height).copy_from_slice(&self.pixels);
+        let dc = BitmapDc::new(&bitmap)?;
+        let motion = motion && !state.reduce_motion;
+        let title = clean_text(&state.title);
+        let has_track = !title.trim().is_empty();
+        let artist = if has_track {
+            clean_text(&state.artist)
+        } else if state.english {
+            "Nothing playing".into()
+        } else {
+            "Ничего не играет".into()
+        };
+        let mut title_area = card.title;
+        if artist.is_empty() {
+            let extra = card.artist.bottom - title_area.bottom;
+            title_area.top += extra;
+            title_area.bottom += extra;
+        }
+        let hdc = dc.handle;
+        let fades = unsafe {
+            SetBkMode(hdc, TRANSPARENT as i32);
+            let title_fade = in_font(hdc, card.title_size, FW_BOLD as i32, || {
+                SetTextColor(hdc, rgb(251, 252, 251));
+                draw_line(
+                    hdc,
+                    if has_track { &title } else { "SoundCloud" },
+                    title_area,
+                    width,
+                    motion,
+                    phase,
+                )
+            });
+            let artist_fade = in_font(hdc, card.artist_size, FW_NORMAL as i32, || {
+                SetTextColor(hdc, rgb(222, 231, 227));
+                draw_line(hdc, &artist, card.artist, width, motion, phase)
+            });
+            if has_track && state.duration.is_finite() && state.duration > 0.0 {
+                fill(
+                    hdc,
+                    rect(0, card.progress_top, width, height),
+                    rgb(68, 80, 75),
+                );
+                let completed = (f64::from(width) * state.elapsed_fraction()).round() as i32;
+                fill(
+                    hdc,
+                    rect(0, card.progress_top, completed, height),
+                    rgb(255, 106, 42),
+                );
+            }
+            [title_fade, artist_fade]
+        };
+        drop(dc);
+        let pixels = bitmap.pixels(width, height);
+        for pixel in &mut *pixels {
+            *pixel |= 0xff00_0000;
+        }
+        for fade in fades.into_iter().flatten() {
+            fade_line(pixels, &self.pixels, width as usize, fade);
+        }
+        Some(Frame {
+            bitmap,
+            moving: fades.iter().any(Option::is_some),
         })
     }
 }
@@ -701,6 +1031,7 @@ struct Fade {
     left: bool,
 }
 
+#[cfg(test)]
 fn preview_bitmap(
     width: i32,
     height: i32,
@@ -708,153 +1039,7 @@ fn preview_bitmap(
     motion: bool,
     phase: u64,
 ) -> Option<Frame> {
-    let card = Card::new(width, height)?;
-    let mut bitmap = Bitmap::new(width, height)?;
-    let dc = BitmapDc::new(&bitmap)?;
-    let motion = motion && !state.reduce_motion;
-    let playing = state.playing;
-    let has_track = !state.title.trim().is_empty();
-    let title = if has_track {
-        &state.title
-    } else {
-        "SoundCloud Desktop"
-    };
-    let artist = if has_track {
-        &state.artist
-    } else if state.english {
-        "Nothing playing"
-    } else {
-        "Ничего не играет"
-    };
-    let timing = has_track
-        && state.duration.is_finite()
-        && state.duration > 0.0
-        && card.clock_top - card.cover.top >= card.title + 4;
-    let title = clean_text(title);
-    let artist = clean_text(artist);
-    let hdc = dc.handle;
-    let fades = unsafe {
-        SetBkMode(hdc, TRANSPARENT as i32);
-        fill(
-            hdc,
-            rect(0, 0, width, height),
-            rgb(CARD_GRAY, CARD_GRAY, CARD_GRAY),
-        );
-        let lower = if timing {
-            card.clock_top - 4
-        } else {
-            card.cover.bottom
-        };
-        let available = (lower - card.cover.top).max(card.title);
-        let show_artist = !artist.is_empty() && available >= card.title + card.artist + 4;
-        let title_step = card.title + 3;
-        let mut lines = vec![title.as_str()];
-        if !motion && available >= 2 * title_step + if show_artist { card.artist + 3 } else { 0 } {
-            lines = in_font(hdc, card.title, FW_SEMIBOLD as i32, || {
-                wrap_title(hdc, &title, card.right - card.left)
-            });
-        }
-        let block = lines.len() as i32 * title_step + if show_artist { card.artist + 2 } else { 0 };
-        let mut top = card.cover.top + ((available - block) / 2).max(0);
-        let title_color = rgb(251, 250, 249);
-        let artist_color = rgb(177, 174, 173);
-        let mut fades = Vec::new();
-        in_font(hdc, card.title, FW_SEMIBOLD as i32, || {
-            SetTextColor(hdc, title_color);
-            for line in lines {
-                let area = rect(card.left, top, card.right, (top + title_step).min(lower));
-                fades.extend(draw_line(hdc, line, area, width, motion, phase));
-                top += title_step;
-            }
-        });
-        if show_artist {
-            let area = rect(
-                card.left,
-                top + 1,
-                card.right,
-                (top + card.artist + 4).min(lower),
-            );
-            in_font(hdc, card.artist, FW_NORMAL as i32, || {
-                SetTextColor(hdc, artist_color);
-                fades.extend(draw_line(hdc, &artist, area, width, motion, phase));
-            });
-        }
-        if timing {
-            let prefix = if playing { 0 } else { card.clock + 3 };
-            if !playing {
-                let pause_height = (card.clock * 2 / 3).max(5);
-                let pause_top = card.clock_top + (card.clock - pause_height) / 2 + 1;
-                let stroke = (card.clock / 5).max(2);
-                for x in [card.left, card.left + stroke + 2] {
-                    fill(
-                        hdc,
-                        rect(x, pause_top, x + stroke, pause_top + pause_height),
-                        artist_color,
-                    );
-                }
-            }
-            let clock = format!(
-                "{} / {}",
-                clock_text(state.time.clamp(0.0, state.duration)),
-                clock_text(state.duration)
-            );
-            in_font(hdc, card.clock, FW_NORMAL as i32, || {
-                SetTextColor(hdc, artist_color);
-                let area = rect(card.left + prefix, card.clock_top, card.right, card.bar.top);
-                draw_line(hdc, &clock, area, width, false, 0);
-            });
-            fill(hdc, card.bar, rgb(64, 62, 61));
-            let completed =
-                ((card.right - card.left) as f64 * state.elapsed_fraction()).round() as i32;
-            let accent = if playing {
-                rgb(255, 85, 0)
-            } else {
-                rgb(193, 111, 76)
-            };
-            fill(
-                hdc,
-                rect(
-                    card.left,
-                    card.bar.top,
-                    card.left + completed,
-                    card.bar.bottom,
-                ),
-                accent,
-            );
-        }
-        fades
-    };
-    drop(dc);
-    let pixels = bitmap.pixels(width, height);
-    for pixel in &mut *pixels {
-        *pixel |= 0xff00_0000;
-    }
-    for fade in &fades {
-        fade_line(pixels, width as usize, *fade);
-    }
-    draw_cover(pixels, width as usize, &card, state.cover_pixels());
-    Some(Frame {
-        bitmap,
-        moving: !fades.is_empty(),
-    })
-}
-
-fn clock_text(seconds: f64) -> String {
-    let seconds = if seconds.is_finite() {
-        seconds.max(0.0) as u64
-    } else {
-        0
-    };
-    if seconds >= 3600 {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    } else {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
-    }
+    Panorama::new(width, height, state.cover_pixels())?.frame(state, motion, phase)
 }
 
 fn clean_text(text: &str) -> String {
@@ -916,20 +1101,6 @@ unsafe fn span(dc: HDC, text: &[u16]) -> i32 {
     size.cx
 }
 
-unsafe fn wrap_title(dc: HDC, title: &str, width: i32) -> Vec<&str> {
-    if unsafe { span(dc, &title.encode_utf16().collect::<Vec<_>>()) } <= width {
-        return vec![title];
-    }
-    let Some((end, _)) = title.match_indices(char::is_whitespace)
-        .take_while(|(end, _)| unsafe { span(dc, &title[..*end].encode_utf16().collect::<Vec<_>>()) } <= width)
-        .last()
-    else { return vec![title] };
-    if end == 0 {
-        return vec![title];
-    }
-    vec![title[..end].trim_end(), title[end..].trim_start()]
-}
-
 unsafe fn draw_line(
     dc: HDC,
     text: &str,
@@ -982,78 +1153,69 @@ unsafe fn draw_line(
     })
 }
 
-fn fade_line(pixels: &mut [u32], width: usize, fade: Fade) {
-    if fade.edge < 2 {
-        return;
-    }
-    for row in pixels
-        .chunks_exact_mut(width)
-        .skip(fade.area.top as usize)
-        .take((fade.area.bottom - fade.area.top) as usize)
-    {
+fn fade_line(pixels: &mut [u32], background: &[u32], width: usize, fade: Fade) {
+    for y in fade.area.top as usize..fade.area.bottom as usize {
         for step in 0..fade.edge {
             let strength = step as f32 / fade.edge as f32;
-            let mix = |pixel: u32| {
-                let [_, r, g, b] = pixel.to_be_bytes();
-                let blend = |channel: u8| mix_channel(CARD_GRAY, f32::from(channel), strength);
-                u32::from_be_bytes([255, blend(r), blend(g), blend(b)])
-            };
-            let right = (fade.area.right - 1 - step) as usize;
-            row[right] = mix(row[right]);
+            let right = y * width + (fade.area.right - 1 - step) as usize;
+            pixels[right] = blend_pixels(background[right], pixels[right], strength);
             if fade.left {
-                let left = (fade.area.left + step) as usize;
-                row[left] = mix(row[left]);
+                let left = y * width + (fade.area.left + step) as usize;
+                pixels[left] = blend_pixels(background[left], pixels[left], strength);
             }
         }
     }
+}
+
+fn blend_pixels(base: u32, top: u32, alpha: f32) -> u32 {
+    let base = base.to_be_bytes();
+    let top = top.to_be_bytes();
+    u32::from_be_bytes([
+        255,
+        mix_channel(base[1], f32::from(top[1]), alpha),
+        mix_channel(base[2], f32::from(top[2]), alpha),
+        mix_channel(base[3], f32::from(top[3]), alpha),
+    ])
 }
 
 fn mix_channel(base: u8, top: f32, alpha: f32) -> u8 {
     (f32::from(base) + (top - f32::from(base)) * alpha).round() as u8
 }
 
-fn draw_cover(canvas: &mut [u32], width: usize, card: &Card, cover: Option<&[u8; COVER_BYTES]>) {
-    let area = card.cover;
-    let side = (area.right - area.left) as f32;
-    let radius = card.radius;
-    for (dy, row) in canvas
-        .chunks_exact_mut(width)
-        .skip(area.top as usize)
-        .take(side as usize)
-        .enumerate()
-    {
-        for (dx, pixel) in row[area.left as usize..area.right as usize]
-            .iter_mut()
-            .enumerate()
-        {
-            let x = dx as f32 + 0.5;
-            let y = dy as f32 + 0.5;
-            let edge_x = x - x.clamp(radius, side - radius);
-            let edge_y = y - y.clamp(radius, side - radius);
-            let coverage = (radius + 0.5 - edge_x.hypot(edge_y)).clamp(0.0, 1.0);
-            if coverage <= 0.0 {
-                continue;
+fn draw_cover(
+    canvas: &mut [u32],
+    width: i32,
+    height: i32,
+    text_top: i32,
+    cover: Option<&[u8; COVER_BYTES]>,
+) {
+    let side = width.max(height) as f32;
+    let offset_x = (side - width as f32) * 0.5;
+    let offset_y = (side - height as f32) * 0.38;
+    let title_y = text_top as f32 / height as f32;
+    let shade_start = title_y - 0.34;
+    for (dy, row) in canvas.chunks_exact_mut(width as usize).enumerate() {
+        let y = (dy as f32 + 0.5) / height as f32;
+        // Adapt the shade to the text position in the shortest Windows thumbnails.
+        let upper = ((y - shade_start) / 0.34).clamp(0.0, 1.0);
+        let lower = ((y - title_y) / (1.0 - title_y)).clamp(0.0, 1.0);
+        let shade = 0.61 * upper * upper + 0.37 * lower;
+        for (dx, pixel) in row.iter_mut().enumerate() {
+            let x = (dx as f32 + 0.5) / width as f32;
+            let mut color = [0x24u8, 0x2d, 0x31]
+                .map(|channel| f32::from(channel) + (1.0 - x) * (1.0 - y) * 13.0);
+            if let Some(cover) = cover {
+                let rgba = sample_cover(
+                    cover,
+                    (dx as f32 + 0.5 + offset_x) / side,
+                    (dy as f32 + 0.5 + offset_y) / side,
+                );
+                for i in 0..3 {
+                    color[i] += (rgba[i] - color[i]) * (rgba[3] / 255.0);
+                }
             }
-            let channels = if let Some(cover) = cover {
-                let rgba = sample_cover(cover, x / side, y / side);
-                [0, 1, 2].map(|index| f32::from(mix_channel(34, rgba[index], rgba[3] / 255.0)))
-            } else {
-                let x = x / side - 0.5;
-                let y = y / side - 0.5;
-                let circle = x.hypot(y);
-                let stem = (0.027..0.072).contains(&x) && (-0.19..0.105).contains(&y);
-                let flag = (0.035..0.172).contains(&x) && (-0.19..-0.13).contains(&y);
-                let note = ((x + 0.026) / 0.10).powi(2) + ((y - 0.106) / 0.063).powi(2) <= 1.0;
-                let shade = if stem || flag || note {
-                    149.0
-                } else if (0.305..=0.319).contains(&circle) {
-                    55.0
-                } else {
-                    34.0
-                };
-                [shade; 3]
-            };
-            let [r, g, b] = channels.map(|component| mix_channel(CARD_GRAY, component, coverage));
+            let [r, g, b] =
+                std::array::from_fn(|i| mix_channel([0x0d, 0x13, 0x14][i], color[i], 1.0 - shade));
             *pixel = u32::from_be_bytes([255, r, g, b]);
         }
     }
@@ -1078,59 +1240,116 @@ fn sample_cover(cover: &[u8; COVER_BYTES], x: f32, y: f32) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
 
     #[test]
     fn disabled_actions_cannot_reach_the_site() {
         let state = TaskbarState {
             can_play: true,
-            can_like: true,
+            shuffle: Some(ShuffleMode::Off),
+            repeat: Some(RepeatMode::Off),
             ..Default::default()
         };
         let buttons = state.buttons();
-        assert_eq!(buttons.action(FIRST_BUTTON), None);
-        assert_eq!(
-            buttons.action(FIRST_BUTTON + 1),
-            Some(TaskbarAction::Toggle)
-        );
-        assert_eq!(buttons.action(FIRST_BUTTON + 3), None);
+        assert_eq!(buttons.action(PREVIOUS_BUTTON), None);
+        assert_eq!(buttons.action(TOGGLE_BUTTON), Some(TaskbarAction::Toggle));
+        assert_eq!(buttons.action(NEXT_BUTTON), None);
+        assert_eq!(buttons.action(SHUFFLE_BUTTON), None);
+        assert_eq!(buttons.action(REPEAT_BUTTON), None);
         assert_eq!(buttons.action(u32::MAX), None);
+        let taskbar = Taskbar::new(null_mut());
+        assert_eq!(
+            taskbar.native_buttons(buttons).map(|button| button.dwFlags),
+            [
+                THBF_DISABLED,
+                THBF_DISABLED,
+                THBF_ENABLED,
+                THBF_DISABLED,
+                THBF_DISABLED
+            ]
+        );
+        let state = TaskbarState {
+            revision: 1,
+            shuffle: None,
+            repeat: None,
+            ..state
+        };
+        assert_eq!(state.buttons().action(SHUFFLE_BUTTON), None);
+        assert_eq!(state.buttons().action(REPEAT_BUTTON), None);
     }
 
     #[test]
-    fn queued_like_keeps_the_revision_published_when_the_button_was_clicked() {
+    fn clicks_use_the_published_revision_and_mode_and_ignore_the_old_like_button() {
         let shown = TaskbarState {
             revision: 42,
-            can_like: true,
+            shuffle: Some(ShuffleMode::Off),
+            repeat: Some(RepeatMode::Off),
+            can_play: true,
+            can_prev: true,
+            can_next: true,
             ..Default::default()
         };
         let mut taskbar = Taskbar::new(null_mut());
         taskbar.published = Some(shown.buttons());
-        taskbar.state = shown;
-        let like = ((THBN_CLICKED << 16) | (FIRST_BUTTON + 3)) as WPARAM;
-        let queued = taskbar.click(like, 0).unwrap();
+        taskbar.state = shown.clone();
+        let native = taskbar.native_buttons(shown.buttons());
+        let click = |id| ((THBN_CLICKED << 16) | id) as WPARAM;
+        assert_eq!(
+            native.map(|button| taskbar.click(click(button.iId), 0)),
+            [
+                Some(TaskbarAction::Shuffle {
+                    revision: 42,
+                    expected: ShuffleMode::Off
+                }),
+                Some(TaskbarAction::Previous),
+                Some(TaskbarAction::Toggle),
+                Some(TaskbarAction::Next),
+                Some(TaskbarAction::Repeat {
+                    revision: 42,
+                    expected: RepeatMode::Off
+                }),
+            ]
+        );
         let next = TaskbarState {
             revision: 43,
-            can_like: true,
-            ..Default::default()
+            shuffle: Some(ShuffleMode::On),
+            repeat: Some(RepeatMode::One),
+            ..shown
         };
         taskbar.update(next);
 
-        assert_eq!(queued, TaskbarAction::Like { revision: 42 });
-        assert_ne!(
-            queued,
-            TaskbarAction::Like {
-                revision: taskbar.state.revision
-            }
+        assert_eq!(
+            taskbar.click(click(SHUFFLE_BUTTON), 0),
+            Some(TaskbarAction::Shuffle {
+                revision: 42,
+                expected: ShuffleMode::Off
+            })
         );
-        // The shell hasn't published the new revision. A click on the old button must
-        // carry the old revision even though the next track is already in our model.
-        assert_eq!(taskbar.click(like, 0), Some(queued));
+        assert_eq!(
+            taskbar.click(click(REPEAT_BUTTON), 0),
+            Some(TaskbarAction::Repeat {
+                revision: 42,
+                expected: RepeatMode::Off
+            })
+        );
         taskbar.published = Some(taskbar.state.buttons());
         assert_eq!(
-            taskbar.click(like, 0),
-            Some(TaskbarAction::Like { revision: 43 })
+            taskbar.click(click(SHUFFLE_BUTTON), 0),
+            Some(TaskbarAction::Shuffle {
+                revision: 43,
+                expected: ShuffleMode::On
+            })
         );
-        assert_eq!(taskbar.click(like, 1), None);
+        assert_eq!(
+            taskbar.click(click(REPEAT_BUTTON), 0),
+            Some(TaskbarAction::Repeat {
+                revision: 43,
+                expected: RepeatMode::One
+            })
+        );
+        assert_eq!(taskbar.click(click(0x5643), 0), None);
+        assert_eq!(taskbar.click(click(REPEAT_BUTTON), 1), None);
+        assert_eq!(taskbar.click(REPEAT_BUTTON as WPARAM, 0), None);
     }
 
     #[test]
@@ -1142,6 +1361,8 @@ mod tests {
         taskbar.observe_explorer(old);
         taskbar.state = TaskbarState {
             can_play: true,
+            revision: 9,
+            repeat: Some(RepeatMode::One),
             title: "Трек".into(),
             ..Default::default()
         };
@@ -1153,7 +1374,17 @@ mod tests {
         assert!(taskbar.published.is_none());
         assert!(!taskbar.preview_enabled);
         assert_eq!(taskbar.state.title, "Трек");
-        assert!(taskbar.state.buttons().actions[1].is_some());
+        let click = ((THBN_CLICKED << 16) | REPEAT_BUTTON) as WPARAM;
+        assert_eq!(taskbar.click(click, 0), None);
+        assert_eq!(taskbar.state.buttons().glyphs()[4], Glyph::RepeatOne);
+        taskbar.published = Some(taskbar.state.buttons());
+        assert_eq!(
+            taskbar.click(click, 0),
+            Some(TaskbarAction::Repeat {
+                revision: 9,
+                expected: RepeatMode::One
+            })
+        );
     }
 
     #[test]
@@ -1187,83 +1418,119 @@ mod tests {
             cover: Some(Arc::from(vec![255; COVER_BYTES - 1])),
             ..TaskbarState::default()
         };
-        assert!(empty.preview_changed(&covered));
-        assert!(!covered.preview_changed(&copy));
-        assert!(covered.preview_changed(&replacement));
-        assert!(covered.preview_changed(&malformed));
-        assert!(!empty.preview_changed(&malformed));
+        assert!(empty.cover_changed(&covered));
+        assert!(!covered.cover_changed(&copy));
+        assert!(covered.cover_changed(&replacement));
+        assert!(covered.cover_changed(&malformed));
+        assert!(!empty.cover_changed(&malformed));
+
+        let mut taskbar = Taskbar::new(null_mut());
+        taskbar.update(covered.clone());
+        taskbar.panorama = Panorama::new(200, 100, taskbar.state.cover_pixels());
+        taskbar.update(TaskbarState {
+            time: 23.0,
+            ..covered
+        });
+        assert!(taskbar.panorama.is_some());
+        taskbar.update(replacement);
+        assert!(taskbar.panorama.is_none());
     }
 
     #[test]
-    fn offscreen_preview_renders_rgba_within_the_cover_area() {
+    fn panorama_spans_the_thumbnail_crops_without_stretching_and_shades_the_bottom() {
+        let cover: Vec<_> = (0..COVER_SIDE * COVER_SIDE)
+            .flat_map(|i| [(i % COVER_SIDE) as u8, (i / COVER_SIDE) as u8, 255, 255])
+            .collect();
         let state = TaskbarState {
             title: "Тест".into(),
-            cover: Some(Arc::from([255, 85, 0, 255].repeat(COVER_SIDE * COVER_SIDE))),
+            cover: Some(cover.into()),
             time: 60.0,
             duration: 120.0,
-            playing: true,
-            ..TaskbarState::default()
+            ..Default::default()
         };
         let (width, height) = (200, 100);
-        let card = Card::new(width, height).unwrap();
         let frame = preview_bitmap(width, height, &state, false, 0).unwrap();
         let pixel = |x, y| unsafe { *frame.bitmap.pixels.add((y * width + x) as usize) };
-        assert_eq!(pixel(card.cover.left, card.cover.top), 0xff18_1818);
-        assert_eq!(
-            pixel(card.cover.left + 10, card.cover.top + 10),
-            0xffff_5500
-        );
-        assert_eq!(pixel(card.cover.left - 1, card.cover.top + 10), 0xff18_1818);
-        assert_eq!(pixel(card.bar.left + 4, card.bar.top), 0xffff_5500);
-        assert_eq!(pixel(card.bar.right - 4, card.bar.top), 0xff40_3e3d);
-        let corner: Vec<_> = (0..8)
-            .flat_map(|y| (0..8).map(move |x| pixel(card.cover.left + x, card.cover.top + y)))
-            .collect();
-        assert!(corner
-            .iter()
-            .any(|color| *color != 0xff18_1818 && *color != 0xffff_5500));
+        let [_, r, g, b] = pixel(0, 0).to_be_bytes();
+        assert_eq!((r, b), (0, 255));
+        assert!((48..=50).contains(&g), "canvas must crop into the square");
+        assert_eq!(pixel(width - 1, 0).to_be_bytes()[1], 255);
+        assert!(pixel(width - 1, height - 3).to_be_bytes()[3] < 55);
+        assert_eq!(pixel(0, height - 1), 0xffff_6a2a);
+        assert_eq!(pixel(width / 2 - 1, height - 1), 0xffff_6a2a);
+        assert_eq!(pixel(width / 2, height - 1), 0xff44_504b);
+        assert_eq!(pixel(width - 1, height - 1), 0xff44_504b);
         assert!(preview_bitmap(481, 280, &state, false, 0).is_none());
     }
 
     #[test]
-    fn thumbnail_fits_requested_pixels_and_keeps_most_width_for_text() {
-        for (requested, width, height) in [(200, 200, 100), (300, 300, 150), (640, 480, 240)] {
-            let lparam = ((requested << 16) | 270) as LPARAM;
+    fn thumbnail_fits_requested_pixels_and_keeps_both_text_lines_at_small_sizes() {
+        for ((requested, max_height), (width, height), font_sizes) in [
+            ((96, 30), (96, 30), (10, 8)),
+            ((180, 90), (180, 90), (15, 10)),
+            ((200, 30), (200, 30), (10, 8)),
+            ((200, 270), (200, 100), (15, 10)),
+            ((300, 115), (300, 115), (21, 13)),
+            ((640, 270), (480, 240), (31, 15)),
+        ] {
+            let lparam = ((requested << 16) | max_height) as LPARAM;
             assert_eq!(thumbnail_size(lparam), (width, height));
             let card = Card::new(width, height).unwrap();
-            let side = card.cover.right - card.cover.left;
-            assert_eq!(side, card.cover.bottom - card.cover.top);
-            assert!((36..=38).contains(&(side * 100 / width)));
-            assert!((card.right - card.left) * 100 / width >= 48);
+            assert_eq!((card.title_size, card.artist_size), font_sizes);
+            assert!(card.title.top >= 0);
+            assert!(card.title.bottom - card.title.top >= card.title_size);
+            assert!(card.title.bottom < card.artist.top);
+            assert!(card.artist.bottom < card.progress_top);
+            let mut empty =
+                preview_bitmap(width, height, &TaskbarState::default(), true, 0).unwrap();
+            assert!(!empty.moving);
+            let pixels = empty.bitmap.pixels(width, height);
+            assert!(pixels.iter().all(|pixel| pixel >> 24 == 255));
+            for area in [card.title, card.artist] {
+                assert!((area.top..area.bottom).any(|y| {
+                    let start = (y * width + area.left) as usize;
+                    pixels[start..start + (area.right - area.left) as usize]
+                        .iter()
+                        .any(|pixel| pixel.to_be_bytes()[1] > 170)
+                }));
+            }
         }
-        assert_eq!(thumbnail_size(((300 << 16) | 115) as LPARAM), (300, 115));
     }
 
     #[test]
     fn marquee_only_moves_after_the_initial_pause_and_respects_reduced_motion() {
         let mut state = TaskbarState {
-            title: "A long title with enough words to fill more than two full rows".into(),
-            artist: "Example artist".into(),
+            title: "После последнего поезда через весь спящий город".into(),
+            artist: "Дальний свет".into(),
+            cover: Some(Arc::from(
+                [92, 170, 127, 255].repeat(COVER_SIDE * COVER_SIDE),
+            )),
             time: 15.0,
             duration: 160.0,
             ..TaskbarState::default()
         };
-        let (width, height) = (200, 120);
-        let mut pause = preview_bitmap(width, height, &state, true, 1200).unwrap();
-        let mut start = preview_bitmap(width, height, &state, true, 0).unwrap();
-        let mut moving = preview_bitmap(width, height, &state, true, 2150).unwrap();
+        let (width, height) = (200, 100);
+        let background = Panorama::new(width, height, state.cover_pixels()).unwrap();
+        let mut pause = background.frame(&state, true, 1200).unwrap();
+        let mut start = background.frame(&state, true, 0).unwrap();
+        let mut moving = background.frame(&state, true, 2150).unwrap();
         assert!(moving.moving);
         assert_eq!(
             start.bitmap.pixels(width, height),
             pause.bitmap.pixels(width, height)
         );
-        assert_ne!(
-            moving.bitmap.pixels(width, height),
-            start.bitmap.pixels(width, height)
-        );
+        let moving_pixels = moving.bitmap.pixels(width, height);
+        assert_ne!(moving_pixels, start.bitmap.pixels(width, height));
+        let area = background.card.title;
+        for y in area.top..area.bottom {
+            for x in [area.left, area.right - 1] {
+                let i = (y * width + x) as usize;
+                assert_eq!(moving_pixels[i], background.pixels[i]);
+            }
+        }
         state.reduce_motion = true;
-        let mut static_start = preview_bitmap(width, height, &state, true, 0).unwrap();
-        let mut static_end = preview_bitmap(width, height, &state, true, 2200).unwrap();
+        let mut static_start = background.frame(&state, true, 0).unwrap();
+        let mut static_end = background.frame(&state, true, 2200).unwrap();
         assert!(!static_start.moving);
         assert_eq!(
             static_start.bitmap.pixels(width, height),
@@ -1282,38 +1549,107 @@ mod tests {
     }
 
     #[test]
-    fn buttons_have_english_and_russian_labels_and_aa_glyphs() {
-        let russian = TaskbarState {
+    fn mode_changes_refresh_native_glyphs_and_localized_tooltips_with_the_same_track() {
+        let initial = TaskbarState {
+            shuffle: Some(ShuffleMode::Order),
+            repeat: Some(RepeatMode::Off),
+            revision: 42,
             playing: true,
-            liked: true,
+            title: "Трек с длинным названием".into(),
             ..Default::default()
-        }
-        .buttons();
-        let english = TaskbarState {
-            playing: true,
-            liked: true,
-            english: true,
-            ..Default::default()
-        }
-        .buttons();
+        };
+        let mut taskbar = Taskbar::new(null_mut());
+        taskbar.update(initial.clone());
+        let started = Instant::now() - Duration::from_secs(2);
+        taskbar.hover = Some(Hover::request(None, started));
+        let russian = taskbar.state.buttons();
+        taskbar.published = Some(russian);
         assert_eq!(
             russian.labels(),
             [
+                "По порядку. Включить перемешивание",
                 "Предыдущий трек",
                 "На паузу",
                 "Следующий трек",
-                "Убрать отметку «Нравится»"
+                "Повтор выключен",
             ]
+        );
+        let next = TaskbarState {
+            shuffle: Some(ShuffleMode::Smart),
+            repeat: Some(RepeatMode::One),
+            revision: 43,
+            ..initial.clone()
+        };
+        assert!(!initial.preview_changed(&next));
+        taskbar.update(next.clone());
+        assert_eq!(
+            taskbar.hover.as_ref().map(|hover| hover.opened),
+            Some(started)
+        );
+        taskbar.update(TaskbarState {
+            english: true,
+            ..next
+        });
+        let english = taskbar.state.buttons();
+        assert!(taskbar.published != Some(english));
+        assert_eq!(
+            english.action(SHUFFLE_BUTTON),
+            Some(TaskbarAction::Shuffle {
+                revision: 43,
+                expected: ShuffleMode::Smart
+            })
+        );
+        assert_eq!(
+            english.action(REPEAT_BUTTON),
+            Some(TaskbarAction::Repeat {
+                revision: 43,
+                expected: RepeatMode::One
+            })
         );
         assert_eq!(
             english.labels(),
-            ["Previous track", "Pause", "Next track", "Unlike"]
+            [
+                "Smart shuffle. Play in order",
+                "Previous track",
+                "Pause",
+                "Next track",
+                "Repeat track"
+            ]
         );
-        for size in [16, 24, 32] {
-            for kind in 0..6 {
-                let handle = icon(kind, size);
-                assert!(!handle.is_null());
-                unsafe { DestroyIcon(handle) };
+        assert_eq!(russian.glyphs()[0], Glyph::ShuffleOff);
+        assert_eq!(english.glyphs()[0], Glyph::SmartShuffle);
+        assert_eq!(russian.glyphs()[4], Glyph::RepeatOff);
+        assert_eq!(english.glyphs()[4], Glyph::RepeatOne);
+        for size in [16, 20, 24, 32, 16] {
+            assert!(taskbar.load_icons(size));
+            let native = taskbar.native_buttons(english);
+            for (button, glyph) in native.iter().zip(english.glyphs()) {
+                assert_eq!(button.hIcon.0, taskbar.icons[glyph as usize]);
+            }
+            for handle in taskbar.icons {
+                let mut bitmap = Bitmap::new(size, size).unwrap();
+                bitmap.pixels(size, size).fill(0xff000000);
+                let dc = BitmapDc::new(&bitmap).unwrap();
+                assert_ne!(
+                    unsafe {
+                        DrawIconEx(
+                            dc.handle,
+                            0,
+                            0,
+                            handle,
+                            size,
+                            size,
+                            0,
+                            null_mut(),
+                            DI_NORMAL,
+                        )
+                    },
+                    0
+                );
+                drop(dc);
+                let pixels = bitmap.pixels(size, size);
+                assert!(pixels.iter().any(|pixel| *pixel & 0x00ff_ffff != 0));
+                assert!(pixels.iter().any(|pixel| *pixel & 0x00ff_ffff == 0));
             }
         }
     }
@@ -1324,10 +1660,14 @@ mod tests {
         else {
             return;
         };
+        std::fs::create_dir_all(&dir).unwrap();
+        for size in [16, 20, 24, 32] {
+            save_native_buttons(&dir, size);
+        }
         let cover: Vec<_> = (0..COVER_SIDE * COVER_SIDE)
             .flat_map(|i| {
-                let u = (i % COVER_SIDE) as f32 / 64.0;
-                let v = (i / COVER_SIDE) as f32 / 64.0;
+                let u = (i % COVER_SIDE) as f32 / COVER_SIDE as f32;
+                let v = (i / COVER_SIDE) as f32 / COVER_SIDE as f32;
                 let wave = (v - 0.47 - (u * 10.0).sin() * 0.12).abs();
                 let glow = (1.0 - wave * 4.0).max(0.0).powi(3) * (1.0 - u * 0.5);
                 [
@@ -1360,27 +1700,117 @@ mod tests {
             reduce_motion: false,
             ..paused.clone()
         };
-        for (file, width, height, state, phase) in [
+        // Optional raw RGBA image, 256 × 256 pixels in row order, for matching a reference.
+        let reference = std::env::var_os("VOLNA_TASKBAR_RENDER_COVER_RGBA").map(|path| {
+            let pixels = std::fs::read(path).unwrap();
+            assert_eq!(pixels.len(), COVER_BYTES);
+            TaskbarState {
+                title: "Северный ветер".into(),
+                artist: "Линия сна".into(),
+                cover: Some(pixels.into()),
+                time: 104.4,
+                duration: 250.0,
+                ..active.clone()
+            }
+        });
+        let mut examples = vec![
+            ("taskbar-96-playing.bmp", 96, 30, &active, 0),
             ("taskbar-200-playing.bmp", 200, 100, &active, 0),
             ("taskbar-300-paused-no-cover.bmp", 300, 150, &paused, 0),
             ("taskbar-480-playing.bmp", 480, 240, &active, 0),
             ("taskbar-300-marquee-start.bmp", 300, 150, &scrolling, 0),
             ("taskbar-300-marquee-shift.bmp", 300, 150, &scrolling, 2500),
-        ] {
-            let mut frame = preview_bitmap(width, height, state, true, phase).unwrap();
-            let pixels = frame.bitmap.pixels(width, height);
-            let mut bmp = vec![0; 54];
-            bmp[..2].copy_from_slice(b"BM");
-            let size = (pixels.len() * 4) as u32;
-            bmp[2..6].copy_from_slice(&(54 + size).to_le_bytes());
-            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
-            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-            bmp[18..22].copy_from_slice(&width.to_le_bytes());
-            bmp[22..26].copy_from_slice(&(-height).to_le_bytes());
-            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
-            bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
-            bmp.extend(pixels.iter().flat_map(|pixel| pixel.to_le_bytes()));
-            std::fs::write(dir.join(file), bmp).unwrap();
+        ];
+        let empty = TaskbarState::default();
+        examples.push(("taskbar-200-empty.bmp", 200, 100, &empty, 0));
+        if let Some(state) = &reference {
+            examples.push(("taskbar-200-reference.bmp", 200, 100, state, 0));
+            examples.push(("taskbar-318-reference.bmp", 318, 156, state, 0));
         }
+        for (file, width, height, state, phase) in examples {
+            let mut frame = preview_bitmap(width, height, state, true, phase).unwrap();
+            save_bmp(&dir.join(file), &mut frame.bitmap, width, height);
+        }
+    }
+
+    fn save_native_buttons(dir: &std::path::Path, side: i32) {
+        let mut taskbar = Taskbar::new(null_mut());
+        assert!(taskbar.load_icons(side));
+        let states = [
+            (ShuffleMode::Off, RepeatMode::Off, false),
+            (ShuffleMode::On, RepeatMode::All, true),
+            (ShuffleMode::Smart, RepeatMode::One, true),
+        ];
+        let tile = side * 3 / 2;
+        let gap = side / 4;
+        let step = tile + gap;
+        let width = step * BUTTON_IDS.len() as i32 + gap;
+        let height = step * states.len() as i32 + gap;
+        let mut bitmap = Bitmap::new(width, height).unwrap();
+        let pixels = bitmap.pixels(width, height);
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let x = i as i32 % width - gap;
+            let y = i as i32 / width - gap;
+            let radius = tile / 6;
+            let dx = ((x % step * 2 + 1 - tile).abs() - tile + radius * 2).max(0);
+            let dy = ((y % step * 2 + 1 - tile).abs() - tile + radius * 2).max(0);
+            let tile_pixel = x >= 0 && y >= 0 && dx * dx + dy * dy <= (radius * 2).pow(2);
+            *pixel = if tile_pixel { 0xff383838 } else { 0xff292929 };
+        }
+        let dc = BitmapDc::new(&bitmap).unwrap();
+        let inset = gap + (tile - side) / 2;
+        for (row, (shuffle, repeat, playing)) in states.into_iter().enumerate() {
+            let state = TaskbarState {
+                shuffle: Some(shuffle),
+                repeat: Some(repeat),
+                playing,
+                ..Default::default()
+            };
+            for (column, button) in taskbar
+                .native_buttons(state.buttons())
+                .into_iter()
+                .enumerate()
+            {
+                assert_ne!(
+                    unsafe {
+                        DrawIconEx(
+                            dc.handle,
+                            inset + step * column as i32,
+                            inset + step * row as i32,
+                            button.hIcon.0,
+                            side,
+                            side,
+                            0,
+                            null_mut(),
+                            DI_NORMAL,
+                        )
+                    },
+                    0
+                );
+            }
+        }
+        drop(dc);
+        save_bmp(
+            &dir.join(format!("buttons-{side}.bmp")),
+            &mut bitmap,
+            width,
+            height,
+        );
+    }
+
+    fn save_bmp(path: &std::path::Path, bitmap: &mut Bitmap, width: i32, height: i32) {
+        let pixels = bitmap.pixels(width, height);
+        let mut bmp = vec![0; 54];
+        bmp[..2].copy_from_slice(b"BM");
+        let size = (pixels.len() * 4) as u32;
+        bmp[2..6].copy_from_slice(&(54 + size).to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&width.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-height).to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+        bmp.extend(pixels.iter().flat_map(|pixel| pixel.to_le_bytes()));
+        std::fs::write(path, bmp).unwrap();
     }
 }

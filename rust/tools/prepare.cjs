@@ -32,7 +32,7 @@ function prepare(out) {
     const digest = createHash('sha256').update(script).digest('base64');
     const policy = "default-src 'none'; script-src 'sha256-" + digest + "'; style-src 'unsafe-inline'; img-src https://*.sndcdn.com data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'";
     const html = '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">' +
-        '<meta http-equiv="Content-Security-Policy" content="' + policy + '"><title>SoundCloud Desktop</title>' +
+        '<meta http-equiv="Content-Security-Policy" content="' + policy + '"><title>SoundCloud</title>' +
         '<style>html,body{margin:0;height:100%;overflow:hidden;background:transparent;color-scheme:dark}</style></head>' +
         '<body><script>' + script + '<\/script></body></html>';
     if (Buffer.byteLength(html) >= 2 * 1024 * 1024) throw Error('Локальная панель не помещается в WebView2');

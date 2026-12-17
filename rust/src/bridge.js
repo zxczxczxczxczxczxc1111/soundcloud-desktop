@@ -1,9 +1,19 @@
 // Доступен только внутри скрипта клиента. У «Моей музыки» собственный порядок
 // очереди, даже когда главная страница с переключателем уже размонтирована.
 let scLibraryOrder;
+let scLastLibraryMode = null;
 let scLibraryModeChanged = () => {};
+let scReadPlaybackModes = () => null;
+let scApplyPlaybackMode = () => false;
+let scWatchPlaybackModes = () => {};
 function scBindLibraryMode(source) {
     scLibraryOrder = source;
+    scReportLibraryMode();
+}
+function scReportLibraryMode() {
+    const mode = scLibraryOrder?.read() ?? null;
+    if (mode === scLastLibraryMode) return;
+    scLastLibraryMode = mode;
     scLibraryModeChanged();
 }
 
@@ -124,15 +134,17 @@ function scSetWindowHidden(hidden) {
         }
     }
 
-    function controls() {
+    function controls(interactive = true) {
         if (!ordinaryPage()) {
-            clearBar();
-            applyTheme(false);
-            changeTrack('');
+            if (interactive) {
+                clearBar();
+                applyTheme(false);
+                changeTrack('');
+            }
             return { root: null, blocked: true };
         }
         const auth = shows(protectedDialog);
-        applyTheme(!auth);
+        if (interactive) applyTheme(!auth);
         const root = document.querySelector('.playControls');
         const busy = auth || shows(consent);
         const adPlaying = !!root && (root.matches(adMode) || shows(ad, root, !!compactBar));
@@ -140,7 +152,7 @@ function scSetWindowHidden(hidden) {
         const privateTrack = !!trackLink?.getAttribute('href') && !publicTrack(trackLink);
         const overlay = !!root && shows(overlays, root, !!compactBar);
         const focused = document.activeElement;
-        if (!busy && !overlay && !adPlaying && !privateTrack && root?.contains(focused) &&
+        if (interactive && !busy && !overlay && !adPlaying && !privateTrack && root?.contains(focused) &&
             focused?.matches('button, a[href], [role="button"], [role="slider"], input[type="range"]')) {
             focused.blur();
         }
@@ -530,8 +542,8 @@ function scSetWindowHidden(hidden) {
             id, tracks: cards(queued, current), order, time, duration, playing: playback.playing, starting: playback.starting,
             volume: volume?.volume ?? lastVolume, muted: volume?.muted ?? false, liked,
             libraryMode,
-            shuffle: libraryMode ? libraryMode !== 'order' : !!shuffle?.matches('.m-shuffling, [aria-pressed="true"]'),
-            repeat: repeat?.matches('.m-one') ? 'one' : repeat?.matches('.m-all') ? 'all' : 'off',
+            shuffle: libraryMode ? libraryMode !== 'order' : shuffleMode(shuffle) === 'on',
+            repeat: repeatMode(repeat),
             error: audio?.error || (root && shows('.playControls__error', root, !!compactBar)) ?
                 (english ? 'Unable to play this track' : 'Не удалось воспроизвести трек') :
                 (commandError?.path === identity && commandError?.route === activeRoute ? commandError.message : ''),
@@ -544,6 +556,53 @@ function scSetWindowHidden(hidden) {
         node.click();
         return true;
     }
+
+    const shuffleMode = button => button?.matches('.m-shuffling, [aria-pressed="true"]') ? 'on' : 'off';
+    const repeatMode = button => button?.matches('.m-one') ? 'one' : button?.matches('.m-all') ? 'all' : 'off';
+    const sensitiveFocus = () => document.activeElement?.closest(protectedDialog +
+        ', input[type="password"], input[type="email"], input[autocomplete~="username"], input[autocomplete~="one-time-code"]');
+
+    function applyMode(name, site, expectedLibraryMode) {
+        if (name === 'repeat') return click(site.repeat);
+        const current = scLibraryOrder?.read() ?? null;
+        if (current !== expectedLibraryMode) return null;
+        const accepted = current ? scLibraryOrder.cycle(current) : click(site.shuffle);
+        if (accepted) queueAt = -Infinity;
+        return accepted;
+    }
+
+    // У панели задач свой снимок кнопок. Он доступен и в скрытом WebView без запуска опроса плеера.
+    function modeSite() {
+        if (suspended || !ordinaryPage() || sensitiveFocus()) return null;
+        const { root, blocked } = controls(false);
+        const track = publicTrack(root?.querySelector('.playbackSoundBadge__titleLink'));
+        if (blocked || !track) return null;
+        return { track, shuffle: root.querySelector('.shuffleControl'), repeat: root.querySelector('.repeatControl') };
+    }
+
+    function describeModes(site, libraryMode) {
+        if (!site) return null;
+        return {
+            track: site.track,
+            shuffle: libraryMode ?? (usable(site.shuffle, true) ? shuffleMode(site.shuffle) : null),
+            repeat: usable(site.repeat, true) ? repeatMode(site.repeat) : null,
+        };
+    }
+
+    let reportModes = () => {};
+    scReadPlaybackModes = () => describeModes(modeSite(), scLibraryOrder?.read() ?? null);
+    scApplyPlaybackMode = (name, track, expected) => {
+        if (name !== 'shuffle' && name !== 'repeat') return false;
+        const site = modeSite(), libraryMode = scLibraryOrder?.read() ?? null;
+        const modes = describeModes(site, libraryMode);
+        if (modes?.track !== track || !expected || modes[name] !== expected) return false;
+        try {
+            return applyMode(name, site, libraryMode) === true;
+        } finally {
+            reportModes();
+            if (!windowHidden()) wake();
+        }
+    };
 
     function pointSlider(node, fraction, vertical = false, rail = node, verticalOffset = 0) {
         if (rail === node && !usable(node, true)) return false;
@@ -682,9 +741,7 @@ function scSetWindowHidden(hidden) {
 
     function dispatch(flag, invoke, queueCommand = false) {
         if (!state.visible || !state.can[flag] || !state.id || !ordinaryPage() || windowHidden()) return false;
-        const sensitive = document.activeElement?.closest(protectedDialog +
-            ', input[type="password"], input[type="email"], input[autocomplete~="username"], input[autocomplete~="one-time-code"]');
-        if (sensitive) return false;
+        if (sensitiveFocus()) return false;
         try {
             const site = player();
             if (site.blocked || !site.root || !identity || identity !== publishedPath || route() !== publishedRoute) {
@@ -756,19 +813,8 @@ function scSetWindowHidden(hidden) {
                 return clicked;
             });
         },
-        toggleShuffle: () => dispatch('shuffle', site => {
-            const current = scLibraryOrder?.read() ?? null;
-            if (current !== state.libraryMode) return null;
-            if (current) {
-                if (!scLibraryOrder.cycle(current)) return false;
-                queueAt = -Infinity;
-                return true;
-            }
-            if (!click(site.shuffle)) return false;
-            queueAt = -Infinity;
-            return true;
-        }),
-        cycleRepeat: () => dispatch('repeat', site => click(site.repeat)),
+        toggleShuffle: () => dispatch('shuffle', site => applyMode('shuffle', site, state.libraryMode)),
+        cycleRepeat: () => dispatch('repeat', site => applyMode('repeat', site, state.libraryMode)),
         matchesQueue(id) {
             if (!state.visible || !state.can.queue || !ordinaryPage() || windowHidden() || !pathOf(queueById.get(id))) return false;
             const site = player();
@@ -793,7 +839,48 @@ function scSetWindowHidden(hidden) {
     }
 
     window.__volnaPlayer = Object.freeze({ diagnostics });
-    scLibraryModeChanged = () => queueMicrotask(wake);
+    scWatchPlaybackModes = callback => {
+        const modeNodes = '.shuffleControl, .repeatControl, .playbackSoundBadge__titleLink, ' + ad + ', ' + overlays;
+        const modeClasses = new Set([...modeNodes.matchAll(/\.([\w-]+)/g)].map(([, name]) => name));
+        const guards = protectedDialog + ', ' + consent;
+        const relevant = (node, selector) => node instanceof Element &&
+            (node.matches(selector) || (node.childElementCount && node.querySelector(selector)));
+        let root, guardNodes = [];
+        const attributeFilter = ['class', 'aria-pressed', 'aria-disabled', 'disabled', 'aria-hidden', 'hidden', 'inert', 'href', 'style', 'data-ad-state'];
+        const attributes = new MutationObserver(records => {
+            if (records.some(({ target, type, attributeName, oldValue, addedNodes, removedNodes }) => type === 'attributes' ?
+                target === root || !root?.contains(target) || relevant(target, modeNodes) ||
+                (attributeName === 'class' && oldValue?.split(/\s+/).some(name => modeClasses.has(name))) :
+                [...addedNodes, ...removedNodes].some(node => relevant(node, modeNodes)))) reportModes();
+        });
+        reportModes = () => {
+            const current = suspended ? null : document.querySelector('.playControls');
+            const nextGuards = suspended ? [] : [...document.querySelectorAll(guards)];
+            if (root !== current || nextGuards.length !== guardNodes.length ||
+                nextGuards.some((node, index) => node !== guardNodes[index])) {
+                attributes.disconnect();
+                root = current;
+                guardNodes = nextGuards;
+                if (root) attributes.observe(root, { subtree: true, childList: true, attributeOldValue: true, attributeFilter });
+                for (const node of guardNodes) attributes.observe(node, { attributeFilter });
+            }
+            callback();
+        };
+        const protectedNodes = '.playControls, ' + guards;
+        const tree = new MutationObserver(records => {
+            if (root && !root.isConnected || records.some(({addedNodes, removedNodes}) =>
+                [...addedNodes, ...removedNodes].some(node => relevant(node, protectedNodes)))) reportModes();
+        });
+        const start = () => { tree.observe(document, { subtree: true, childList: true }); reportModes(); };
+        window.addEventListener('pageshow', start);
+        window.addEventListener('pagehide', () => { tree.disconnect(); reportModes(); });
+        document.addEventListener('visibilitychange', reportModes);
+        document.addEventListener('focusin', reportModes);
+        document.addEventListener('focusout', () => queueMicrotask(reportModes));
+        scSubscribeWindowHidden(reportModes);
+        start();
+    };
+    scLibraryModeChanged = () => queueMicrotask(() => { wake(); reportModes(); });
     for (const type of ['play', 'playing', 'loadedmetadata', 'waiting', 'stalled', 'seeking', 'seeked', 'canplay', 'pause', 'emptied']) {
         document.addEventListener(type, observeAudio, true);
     }

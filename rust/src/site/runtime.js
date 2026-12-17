@@ -1,6 +1,7 @@
 // Функция видна только соседним скриптам в общем замыкании документа.
 var scSiteReadUser;
 var scMatchesOwner;
+var scMatchesPlaybackOwner;
 var scRecapIdentity;
 var scSiteSubscribeUser;
 var scWakeAfterSleep;
@@ -38,6 +39,7 @@ function scSubscribeUser(listener) {
     let activeBody, waveOwner = 0, failedOwner = 0, waveRetryAt = 0, currentOptions, settingsUnsubscribe;
     let style, sheet, lastCss, lastFrameCss, radar;
     let mediaTrack, wavePreferences, waveCheckpoint;
+    let readPlayback, unconfirmedPausedPlayback;
     let timer, scheduled = false, suspended = false;
     let checkpointing = false, checkpointUser = 0, hiddenProof;
     const hasWindowVisibility = typeof scIsWindowHidden === 'function' && typeof scSubscribeWindowHidden === 'function';
@@ -60,7 +62,18 @@ function scSubscribeUser(listener) {
     function userChanged(id) {
         wavePreferences = undefined;
         if (waveOwner && waveOwner !== id) stopWave();
-        scPublishState(id);
+        const previous = unconfirmedPausedPlayback;
+        unconfirmedPausedPlayback = undefined;
+        // На паузе наблюдатель не повторяет неизменившийся трек после подтверждения профиля.
+        const samePage = id && !scOwner && previous && previous.session === identity.session &&
+            previous.body === document.body && previous.page === location.href && previous.route === scHistoryRoute &&
+            previous.track === scTrack?.url && !document.querySelector(scSensitivePlayback);
+        const track = samePage ? readPlayback?.() : null;
+        if (track && !track.isPlaying && scMusicUrl(track.url, true) === previous.track) {
+            scPlaybackUpdate(id, 'soundcloud:track-update', track);
+        } else {
+            scPublishState(id);
+        }
         for (const listener of [...userListeners]) {
             try {
                 listener(id);
@@ -73,8 +86,10 @@ function scSubscribeUser(listener) {
     function forgetUser(profile = '') {
         const previous = identity.id;
         hiddenProof = undefined;
+        unconfirmedPausedPlayback = undefined;
         identity = newIdentity(profile);
         if (previous) userChanged(0);
+        else if (typeof scPublishPlaybackModes === 'function') queueMicrotask(() => scPublishPlaybackModes());
     }
 
     function profileFrom(value) {
@@ -118,6 +133,11 @@ function scSubscribeUser(listener) {
         if (!userId(user) || suspended || !activeBody || activeBody !== document.body || !allowed() || waveOwner !== user) return false;
         const account = readIdentity();
         return account.id === user;
+    };
+    scMatchesPlaybackOwner = user => {
+        if (suspended || !activeBody || activeBody !== document.body || !allowed()) return false;
+        const account = readIdentity();
+        return user === 0 ? !account.profile : account.id === user;
     };
 
     function findSiteApi() {
@@ -223,7 +243,13 @@ function scSubscribeUser(listener) {
         send(channel, ...args) {
             if (suspended || !allowed()) return;
             if (channel === 'soundcloud:track-update' || channel === 'soundcloud:track-meta') {
-                scPlaybackUpdate(identity.id, channel, channel === 'soundcloud:track-update' ? args[0]?.data : args[0]);
+                const account = identity;
+                scPlaybackUpdate(account.id, channel, channel === 'soundcloud:track-update' ? args[0]?.data : args[0]);
+                if (channel === 'soundcloud:track-update') {
+                    unconfirmedPausedPlayback = identity === account && !account.id && account.profile && scTrack && !scTrack.isPlaying ? {
+                        session: account.session, body: activeBody, page: location.href, route: scHistoryRoute, track: scTrack.url,
+                    } : undefined;
+                }
                 return;
             }
             if (channel === 'soundcloud:open-history') {
@@ -339,6 +365,7 @@ function scSubscribeUser(listener) {
         activeBody = undefined;
         wavePreferences = undefined;
         window.__soundCloudMonitor?.dispose();
+        readPlayback = unconfirmedPausedPlayback = undefined;
         mediaTrack = undefined;
         currentOptions = undefined;
         style?.remove();
@@ -472,8 +499,9 @@ function scSubscribeUser(listener) {
             if (!activeBody) {
                 activeBody = document.body;
                 installApi();
+                readIdentity();
                 scPublishState(identity.id, true);
-                scLegacySite.audio();
+                scLegacySite.audio(snapshot => { readPlayback = snapshot; });
                 scLegacySite.homePage();
                 scLegacySite.search();
             }

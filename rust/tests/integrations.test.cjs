@@ -3,6 +3,7 @@
 const { tmpdir } = require('node:os');
 
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const { join, relative, resolve } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -218,7 +219,7 @@ test('старое формирование карточки Discord работ�
     assert.equal(sent.length, 1);
 });
 
-test('пауза с метаданными очищает реальный формат IPC и закрывает только прежнее соединение', async (t) => {
+test('пауза очищает IPC: неподтверждённое соединение закрывается, здоровое переживает короткий переход', async (t) => {
     const rpc = require.resolve('@xhayper/discord-rpc', { paths: [desktop] });
     const original = require.cache[rpc];
     const library = require(rpc);
@@ -290,6 +291,146 @@ test('пауза с метаданными очищает реальный фо�
     assert.equal(frames[3].connection, frames[2].connection);
     assert.equal(connections.length, 2);
     assert.deepEqual(closed, [connections[0]]);
+
+    for (const [gap, title] of [[{ isPlaying: false }, 'After pause'], [{ duration: '0:00' }, 'After zero duration']]) {
+        clock += 6000;
+        const fresh = { ...playing, title, url: 'https://soundcloud.com/label/' + title.toLowerCase().replaceAll(' ', '-') };
+        const metadata = { ...meta, url: fresh.url };
+        const before = frames.length;
+        await request('desktop:playback', [{ ...fresh, ...gap }, metadata]);
+        assert.equal(frames.length, before + 1);
+        assert.deepEqual(frames[before].frame.args, { pid: process.pid });
+        await waitForTimers();
+        clock += 300;
+        await request('desktop:playback', [fresh, metadata]);
+        await waitForTimers();
+        assert.equal(frames.length, before + 2);
+        assert.equal(frames[before + 1].frame.args.activity.details, title);
+        assert.equal(frames[before + 1].frame.args.activity.timestamps.end, clock + 19000);
+        assert.ok(frames.slice(before).every(({ connection }) => connection === connections[1]));
+        assert.equal(connections.length, 2);
+        assert.deepEqual(closed, [connections[0]]);
+    }
+
+    const before = frames.length;
+    await request('desktop:playback', [{ ...next, isPlaying: false }, { ...meta, url: next.url }]);
+    await waitForTimers();
+    assert.equal(frames.length, before + 1);
+    assert.deepEqual(closed, [connections[0]]);
+    await request('desktop:playback', [null, null], user + 1);
+    await waitForTimers();
+    assert.equal(frames.length, before + 1);
+    assert.deepEqual(closed, connections);
+});
+
+async function assertSilentCloseReleasesTimers(t, unanswered) {
+    const rpc = require.resolve('@xhayper/discord-rpc', { paths: [desktop] });
+    const original = require.cache[rpc];
+    const library = require(rpc);
+    const presenceFile = require.resolve(join(legacyDirectory, 'services/presenceService.js'));
+    const originalPresence = require.cache[presenceFile];
+    const activeTimeouts = () => process.getActiveResourcesInfo().filter((type) => type === 'Timeout').length;
+    const sentActivity = Promise.withResolvers();
+    const clearedActivity = Promise.withResolvers();
+    class LocalSocket extends EventEmitter {
+        readyState = 'open';
+        incoming = [];
+        read() { return this.incoming.shift() ?? null; }
+        write(packet) {
+            const opcode = packet.readUInt32LE(0);
+            let message;
+            let action;
+            if (opcode === library.IPC.IPC_OPCODE.HANDSHAKE) {
+                message = { cmd: 'DISPATCH', evt: 'READY', data: { user: { id: '1', username: 'fixture' } } };
+            } else {
+                assert.equal(opcode, library.IPC.IPC_OPCODE.FRAME);
+                const frame = JSON.parse(packet.subarray(8).toString('utf8'));
+                assert.equal(frame.cmd, 'SET_ACTIVITY');
+                action = frame.args.activity ? 'set' : 'clear';
+                if (action === 'set') sentActivity.resolve();
+                if (action === unanswered) return;
+                message = { cmd: frame.cmd, nonce: frame.nonce, data: null };
+            }
+            const body = Buffer.from(JSON.stringify(message));
+            const reply = Buffer.alloc(8 + body.length);
+            reply.writeUInt32LE(library.IPC.IPC_OPCODE.FRAME);
+            reply.writeUInt32LE(body.length, 4);
+            body.copy(reply, 8);
+            queueMicrotask(() => {
+                this.incoming.push(reply);
+                this.emit('readable');
+                if (action === 'clear') clearedActivity.resolve();
+            });
+        }
+        disconnect() {
+            this.readyState = 'closed';
+            this.emit('close');
+        }
+        destroy() { this.disconnect(); }
+    }
+    const socket = new LocalSocket();
+    let client;
+    let disconnected = 0;
+    class LocalIpc extends library.IPC.IPCTransport {
+        async getSocket() { return socket; }
+    }
+    class FixtureDiscord extends library.Client {
+        constructor(options) {
+            super({ ...options, transport: { type: LocalIpc } });
+            client = this;
+            this.on('disconnected', () => { disconnected++; });
+        }
+    }
+    require.cache[rpc] = { id: rpc, filename: rpc, loaded: true, exports: { ...library, Client: FixtureDiscord } };
+    delete require.cache[presenceFile];
+    const { PresenceService } = require(presenceFile);
+    const presence = new PresenceService({ get: (key, fallback) => key === 'discordRichPresence' ? true : fallback }, { translate: (key) => key });
+    t.after(async () => {
+        try {
+            await presence.dispose();
+        } finally {
+            if (client?.nonceMap.size) client.transport.emit('close', 'fixture cleanup');
+            clearInterval(client?.transport.heartbeatTimer);
+            clearTimeout(client?.transport.timeoutTimer);
+            if (original) require.cache[rpc] = original;
+            else delete require.cache[rpc];
+            if (originalPresence) require.cache[presenceFile] = originalPresence;
+            else delete require.cache[presenceFile];
+        }
+    });
+    const warnings = t.mock.method(console, 'warn', () => undefined);
+    const baseline = activeTimeouts();
+    const playing = presence.updatePresence(track, meta);
+    await (unanswered === 'set' ? sentActivity.promise : playing);
+    const clearing = presence.updatePresence({ ...track, isPlaying: false }, meta);
+    if (!unanswered) await clearing;
+    if (unanswered === 'set') await clearedActivity.promise;
+    const pending = unanswered ? 1 : 0;
+    assert.equal(client.transport.isOpen, true);
+    assert.equal(client.nonceMap.size, pending);
+    assert.equal(activeTimeouts(), baseline + 2 + pending);
+
+    socket.disconnect();
+    assert.equal(disconnected, 0);
+    assert.equal(presence.isConnected(), false);
+    await presence.dispose();
+    await Promise.all([playing, clearing]);
+    assert.equal(client.nonceMap.size, 0);
+    assert.equal(activeTimeouts(), baseline);
+    assert.equal(disconnected, pending);
+    assert.equal(warnings.mock.callCount(), unanswered === 'clear' ? 1 : 0);
+}
+
+test('выход после тихого обрыва IPC на паузе освобождает таймеры Discord SDK', async (t) => {
+    await assertSilentCloseReleasesTimers(t);
+});
+
+test('тихий обрыв IPC до ответа на очистку освобождает таймер запроса Discord SDK', async (t) => {
+    await assertSilentCloseReleasesTimers(t, 'clear');
+});
+
+test('тихий обрыв IPC при зависшей отправке освобождает таймер запроса Discord SDK', async (t) => {
+    await assertSilentCloseReleasesTimers(t, 'set');
 });
 
 test('простой отмечается старым AwayTracker, диагностика и резервные копии получают только локальные данные', async (t) => {

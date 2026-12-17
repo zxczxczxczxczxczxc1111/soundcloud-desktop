@@ -21,7 +21,7 @@ use crate::{
         Platform, SystemEvent, TaskbarAction, TaskbarStage, TaskbarState, WindowIntegration,
         WindowMode,
     },
-    site_state::{self, SiteState, MAX_SAFE_INT},
+    site_state::{self, PlaybackModes, SiteState, MAX_SAFE_INT},
     transport::{self, Transport},
     tray::Tray,
     HostEvent,
@@ -238,37 +238,102 @@ impl DwmTrace {
 }
 
 #[derive(Default)]
-struct LikeBinding {
+struct ModeBinding {
     serial: u64,
-    target: Option<(u64, u64, String)>,
+    active: Option<ModeSource>,
+    pending: Option<ModeSource>,
 }
 
-impl LikeBinding {
-    fn update(&mut self, generation: u64, user: u64, track: Option<&str>) {
-        let Some(url) = track.filter(|url| user > 0 && !url.is_empty()) else {
-            self.target = None;
-            return;
-        };
+#[derive(PartialEq, Eq)]
+struct ModeSource {
+    generation: u64,
+    page: String,
+    modes: PlaybackModes,
+}
+
+impl ModeSource {
+    fn matches(&self, generation: u64, page: &str, state: &SiteState) -> bool {
+        self.generation == generation
+            && self.page == page
+            && self.modes.user == state.user
+            && state
+                .track
+                .as_ref()
+                .is_some_and(|track| track.url == self.modes.track)
+    }
+
+    fn same_context(&self, next: &Self) -> bool {
+        self.generation == next.generation
+            && self.page == next.page
+            && self.modes.token == next.modes.token
+            && self.modes.user == next.modes.user
+            && self.modes.track == next.modes.track
+            && self.modes.shuffle.is_some() == next.modes.shuffle.is_some()
+            && self.modes.repeat.is_some() == next.modes.repeat.is_some()
+    }
+}
+
+impl ModeBinding {
+    fn update(&mut self, generation: u64, page: &str, state: &SiteState) -> bool {
         if self
-            .target
+            .pending
             .as_ref()
-            .is_some_and(|(doc, owner, track)| *doc == generation && *owner == user && track == url)
+            .is_some_and(|source| source.matches(generation, page, state))
         {
-            return;
+            let pending = self.pending.take();
+            if pending == self.active {
+                return false;
+            }
+            if !matches!((&self.active, &pending), (Some(active), Some(next)) if active.same_context(next))
+            {
+                self.serial = self.serial.checked_add(1).unwrap_or(1);
+            }
+            self.active = pending;
+            true
+        } else if self
+            .active
+            .as_ref()
+            .is_some_and(|source| !source.matches(generation, page, state))
+        {
+            self.active = None;
+            true
+        } else {
+            false
         }
-        self.serial = self.serial.checked_add(1).unwrap_or(1);
-        self.target = Some((generation, user, url.to_owned()));
     }
 
     fn revision(&self) -> u64 {
-        self.target.as_ref().map_or(0, |_| self.serial)
+        self.active
+            .as_ref()
+            .filter(|source| source.modes.shuffle.is_some() || source.modes.repeat.is_some())
+            .map_or(0, |_| self.serial)
     }
 
-    fn expected(&self, generation: u64, revision: u64) -> Option<&str> {
-        self.target
-            .as_ref()
-            .filter(|(doc, _, _)| *doc == generation && revision == self.serial)
-            .map(|(_, _, url)| url.as_str())
+    fn expected(
+        &self,
+        generation: u64,
+        page: &str,
+        action: TaskbarAction,
+    ) -> Option<&PlaybackModes> {
+        let source = self.active.as_ref()?;
+        let revision = match action {
+            TaskbarAction::Shuffle { revision, expected }
+                if source.modes.shuffle == Some(expected) =>
+            {
+                revision
+            }
+            TaskbarAction::Repeat { revision, expected }
+                if source.modes.repeat == Some(expected) =>
+            {
+                revision
+            }
+            _ => return None,
+        };
+        (source.generation == generation
+            && source.page == page
+            && revision != 0
+            && revision == self.serial)
+            .then_some(&source.modes)
     }
 }
 
@@ -282,7 +347,7 @@ pub struct Desktop {
     backup_settings: BackupSettings,
     state: Option<SiteSnapshot>,
     cover: Option<std::sync::Arc<[u8]>>,
-    like: LikeBinding,
+    modes: ModeBinding,
     last_url: Option<String>,
     proxy: EventLoopProxy<HostEvent>,
     panel_profile: PathBuf,
@@ -331,7 +396,7 @@ impl Desktop {
             backup_settings: BackupSettings::default(),
             state: None,
             cover: None,
-            like: LikeBinding::default(),
+            modes: ModeBinding::default(),
             last_url: None,
             proxy,
             panel_profile,
@@ -390,7 +455,7 @@ impl Desktop {
             .as_ref()
             .is_some_and(|current| !same_route(current, &url))
         {
-            self.navigation_started(access.site, access.transport);
+            self.site_route_changed(access.site, access.transport, &url);
         }
         let old = self.state.as_ref();
         let old_user = old.map(|source| source.state.user);
@@ -421,13 +486,7 @@ impl Desktop {
         self.english = state.english();
         self.recap.identify(state.user, Instant::now());
         tray.update(self.english, playing);
-        if !cfg!(feature = "qa") {
-            self.like.update(
-                access.generation,
-                state.user,
-                state.track.as_ref().map(|track| track.url.as_str()),
-            );
-        }
+        let modes_changed = self.modes.update(access.generation, &url, &state);
         let changed = self.state.as_ref().is_none_or(|old| {
             old.state.user != state.user
                 || old.state.track != state.track
@@ -439,6 +498,7 @@ impl Desktop {
             access.transport.playback(state.user, track, meta);
         }
         if changed
+            || modes_changed
             || self.state.as_ref().is_some_and(|old| {
                 old.state.english() != state.english()
                     || reduces_motion(&old.state) != reduces_motion(&state)
@@ -469,7 +529,8 @@ impl Desktop {
     pub fn navigation_started(&mut self, site: &WebView, transport: &Transport) {
         self.close(Some(site));
         self.last_url = None;
-        self.like.target = None;
+        self.modes.active = None;
+        self.modes.pending = None;
         self.cover = None;
         if let Some(old) = self.state.take() {
             if old.state.track.is_some() {
@@ -479,6 +540,16 @@ impl Desktop {
         self.taskbar(&SiteState::default());
     }
 
+    fn site_route_changed(&mut self, site: &WebView, transport: &Transport, url: &str) {
+        let pending = self
+            .modes
+            .pending
+            .take()
+            .filter(|source| source.page == url);
+        self.navigation_started(site, transport);
+        self.modes.pending = pending;
+    }
+
     pub fn source_changed(&mut self, site: &WebView, transport: &Transport, url: &str) -> bool {
         if !browser::is_music_page(url)
             || self
@@ -486,7 +557,7 @@ impl Desktop {
                 .as_ref()
                 .is_some_and(|current| !same_route(current, url))
         {
-            self.navigation_started(site, transport);
+            self.site_route_changed(site, transport, url);
             self.last_url = Some(url.to_owned());
             return browser::is_music_page(url);
         }
@@ -1008,19 +1079,14 @@ impl Desktop {
         event: SystemEvent,
     ) -> Result<(), Box<dyn Error>> {
         match event {
-            SystemEvent::Taskbar(TaskbarAction::Like { revision }) => {
-                if !cfg!(feature = "qa") {
-                    if let Some(expected) = self.like.expected(access.generation, revision) {
-                        browser::control(access.site, Control::Like, &json!(expected))?;
-                    }
-                }
-            }
             SystemEvent::Taskbar(action) => {
                 let playback = match action {
+                    TaskbarAction::Shuffle { .. } | TaskbarAction::Repeat { .. } => {
+                        return self.playback_mode(access, action);
+                    }
                     TaskbarAction::Previous => OpenAction::Previous,
                     TaskbarAction::Toggle => OpenAction::Toggle,
                     TaskbarAction::Next => OpenAction::Next,
-                    TaskbarAction::Like { .. } => unreachable!(),
                 };
                 browser::perform(access.site, Shortcut::Open(playback))?;
             }
@@ -1112,13 +1178,57 @@ impl Desktop {
         }
     }
 
+    pub fn playback_modes(&mut self, access: &Access<'_>, page: &str, modes: PlaybackModes) {
+        self.modes.pending = Some(ModeSource {
+            generation: access.generation,
+            page: page.to_owned(),
+            modes,
+        });
+        if let Some(state) = self.state.as_ref().filter(|state| {
+            state.generation == access.generation && self.last_url.as_deref() == Some(page)
+        }) {
+            if self.modes.update(access.generation, page, &state.state) {
+                self.taskbar(&state.state.clone());
+            }
+        }
+    }
+
+    fn playback_mode(
+        &self,
+        access: &Access<'_>,
+        action: TaskbarAction,
+    ) -> Result<(), Box<dyn Error>> {
+        if access.music_loaded && !access.proxy_recovery {
+            let page = access.site.url()?;
+            if let Some(modes) = self.modes.expected(access.generation, &page, action) {
+                let (command, data) = match action {
+                    TaskbarAction::Shuffle { expected, .. } => (
+                        Control::Shuffle,
+                        json!({
+                            "user": modes.user, "track": modes.track, "token": modes.token, "shuffle": expected,
+                        }),
+                    ),
+                    TaskbarAction::Repeat { expected, .. } => (
+                        Control::Repeat,
+                        json!({
+                            "user": modes.user, "track": modes.track, "token": modes.token, "repeat": expected,
+                        }),
+                    ),
+                    _ => return Ok(()),
+                };
+                browser::control(access.site, command, &data)?;
+            }
+        }
+        Ok(())
+    }
+
     fn taskbar(&mut self, state: &SiteState) {
         if let Some(trace) = &self.dwm_trace {
             trace.track(state.track.is_some());
         }
         let taskbar = if let Some(track) = &state.track {
             TaskbarState {
-                revision: self.like.revision(),
+                revision: self.modes.revision(),
                 english: state.english(),
                 reduce_motion: reduces_motion(state),
                 title: track.title.clone(),
@@ -1127,11 +1237,19 @@ impl Desktop {
                 time: seconds(&track.elapsed),
                 duration: seconds(&track.duration),
                 playing: track.is_playing,
-                liked: track.is_liked,
+                shuffle: self
+                    .modes
+                    .active
+                    .as_ref()
+                    .and_then(|source| source.modes.shuffle),
+                repeat: self
+                    .modes
+                    .active
+                    .as_ref()
+                    .and_then(|source| source.modes.repeat),
                 can_play: true,
                 can_prev: true,
                 can_next: true,
-                can_like: self.like.revision() != 0,
             }
         } else {
             TaskbarState {
@@ -1381,22 +1499,93 @@ mod tests {
     }
 
     #[test]
-    fn queued_like_cannot_follow_a_track_or_account_change() {
-        let mut bind = LikeBinding::default();
-        bind.update(1, 21, Some("/artist/first"));
-        let first = bind.revision();
-        bind.update(1, 21, Some("/artist/first"));
-        assert_eq!(bind.expected(1, first), Some("/artist/first"));
-        bind.update(1, 21, Some("/artist/second"));
-        let second = bind.revision();
-        assert_eq!(bind.expected(1, first), None);
-        assert_eq!(bind.expected(1, second), Some("/artist/second"));
-        bind.update(1, 22, Some("/artist/second"));
-        assert_eq!(bind.expected(1, second), None);
-        let third = bind.revision();
-        assert_eq!(bind.expected(2, third), None);
-        bind.update(2, 0, None);
+    fn taskbar_mode_buttons_follow_the_current_track_owner_and_document() {
+        use crate::site_state::{RepeatMode, ShuffleMode};
+
+        let page = "https://soundcloud.com/discover";
+        let track = "https://soundcloud.com/artist/first";
+        let token = "12345678-1234-1234-1234-123456789012";
+        let mut site = SiteState::default();
+        let mut bind = ModeBinding::default();
+        let modes = PlaybackModes {
+            user: 0,
+            track: track.to_owned(),
+            token: token.to_owned(),
+            shuffle: Some(ShuffleMode::Smart),
+            repeat: None,
+        };
+        bind.pending = Some(ModeSource {
+            generation: 1,
+            page: page.to_owned(),
+            modes: modes.clone(),
+        });
+        assert!(!bind.update(1, page, &site));
         assert_eq!(bind.revision(), 0);
+        site.track = Some(serde_json::from_value(json!({ "title": "First", "author": "Artist", "artwork": "", "elapsed": "0:00",
+            "duration": "4:00", "isPlaying": false, "isLiked": false, "url": track, "artistUrl": "" })).unwrap());
+        assert!(bind.update(1, page, &site));
+        let first = bind.revision();
+        let shuffle = |revision, expected| TaskbarAction::Shuffle { revision, expected };
+        let repeat = |revision, expected| TaskbarAction::Repeat { revision, expected };
+        assert_eq!(
+            bind.expected(1, page, shuffle(first, ShuffleMode::Smart)),
+            Some(&modes)
+        );
+        assert_eq!(bind.expected(1, page, repeat(first, RepeatMode::One)), None);
+        assert_eq!(
+            bind.expected(2, page, shuffle(first, ShuffleMode::Smart)),
+            None
+        );
+        assert_eq!(
+            bind.expected(1, track, shuffle(first, ShuffleMode::Smart)),
+            None
+        );
+
+        let changed = PlaybackModes {
+            repeat: Some(RepeatMode::One),
+            ..modes
+        };
+        bind.pending = Some(ModeSource {
+            generation: 1,
+            page: page.to_owned(),
+            modes: changed.clone(),
+        });
+        assert!(bind.update(1, page, &site));
+        let second = bind.revision();
+        assert_eq!(
+            bind.expected(1, page, shuffle(first, ShuffleMode::Smart)),
+            None
+        );
+        assert_eq!(
+            bind.expected(1, page, repeat(second, RepeatMode::One)),
+            Some(&changed)
+        );
+        let changed = PlaybackModes {
+            shuffle: Some(ShuffleMode::Order),
+            ..changed
+        };
+        bind.pending = Some(ModeSource {
+            generation: 1,
+            page: page.to_owned(),
+            modes: changed.clone(),
+        });
+        assert!(bind.update(1, page, &site));
+        assert_eq!(bind.revision(), second);
+        assert_eq!(
+            bind.expected(1, page, shuffle(second, ShuffleMode::Smart)),
+            None
+        );
+        assert_eq!(
+            bind.expected(1, page, repeat(second, RepeatMode::One)),
+            Some(&changed)
+        );
+        site.user = 22;
+        assert!(bind.update(1, page, &site));
+        assert_eq!(bind.revision(), 0);
+        assert_eq!(
+            bind.expected(1, page, repeat(second, RepeatMode::One)),
+            None
+        );
     }
 }
 #[test]

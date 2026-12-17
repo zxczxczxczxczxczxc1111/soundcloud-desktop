@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
     setActivity: vi.fn(),
     clearActivity: vi.fn(),
     destroy: vi.fn(),
-    clients: [] as { isConnected: boolean; disconnected?: () => void }[],
+    clients: [] as { isConnected: boolean; disconnected?: () => void; transport: { isOpen: boolean } }[],
 }));
 vi.mock('@xhayper/discord-rpc', () => ({
     Client: class {
@@ -225,13 +225,127 @@ it('на паузе убирает статус', async () => {
     expect(mocks.setActivity).toHaveBeenCalledTimes(1);
 });
 
+it.each([{ isPlaying: false }, { duration: '0:00' }])('при кратком переходе %o очищает статус и отправляет новый трек по тому же соединению', async (gap) => {
+    await service.updatePresence(track);
+    await vi.advanceTimersByTimeAsync(6000);
+    const next = { ...track, title: 'Second', url: 'https://soundcloud.com/artist/second', elapsed: '0:01' };
+    const pause = service.updatePresence({ ...next, ...gap });
+    expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+    await pause;
+    await vi.advanceTimersByTimeAsync(300);
+    await service.updatePresence(next);
+    expect(mocks.setActivity).toHaveBeenLastCalledWith(expect.objectContaining({ details: 'Second', startTimestamp: Date.now() - 1000 }));
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(mocks.login).toHaveBeenCalledTimes(1);
+    expect(mocks.destroy).not.toHaveBeenCalled();
+});
+
+it('дожидается подтверждения очистки, соблюдает интервал и отправляет ту же карточку заново', async () => {
+    await service.updatePresence(track);
+    await vi.advanceTimersByTimeAsync(4800);
+    let acknowledge!: () => void;
+    mocks.clearActivity.mockReturnValueOnce(new Promise<void>(resolve => { acknowledge = resolve; }));
+    const paused = service.updatePresence({ ...track, isPlaying: false });
+    await service.updatePresence({ ...track, elapsed: '0:15' });
+    const startedAt = Date.now() - 15000;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+    acknowledge();
+    await paused;
+    await vi.advanceTimersByTimeAsync(99);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(2);
+    expect(mocks.setActivity).toHaveBeenLastCalledWith(expect.objectContaining({ startTimestamp: startedAt }));
+    expect(mocks.login).toHaveBeenCalledTimes(1);
+});
+
+it('дожидается очистки после истечения интервала и отправляет тот же payload', async () => {
+    await service.updatePresence(track);
+    const first = mocks.setActivity.mock.lastCall?.[0];
+    await vi.advanceTimersByTimeAsync(6000);
+    let acknowledge!: () => void;
+    mocks.clearActivity.mockReturnValueOnce(new Promise<void>(resolve => { acknowledge = resolve; }));
+    const paused = service.updatePresence({ ...track, isPlaying: false });
+    await service.updatePresence({ ...track, elapsed: '0:16' });
+    expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+    acknowledge();
+    await paused;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(2);
+    expect(mocks.setActivity).toHaveBeenLastCalledWith(first);
+    expect(mocks.login).toHaveBeenCalledTimes(1);
+});
+
+it('повторная пауза не продлевает соединение и не отправляет повторную очистку', async () => {
+    await service.updatePresence(track);
+    const paused = { ...track, isPlaying: false };
+    await service.updatePresence(paused);
+    await vi.advanceTimersByTimeAsync(29999);
+    await service.updatePresence(paused);
+    expect(mocks.destroy).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+});
+
+it('при тихом обрыве во время паузы открывает новое соединение, а старые события игнорирует', async () => {
+    await service.updatePresence(track);
+    await service.updatePresence({ ...track, isPlaying: false });
+    const old = mocks.clients[0];
+    old.transport.isOpen = false;
+    expect(service.isConnected()).toBe(false);
+    await vi.advanceTimersByTimeAsync(6000);
+    await service.updatePresence(track);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.login).toHaveBeenCalledTimes(2);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(2);
+    old.disconnected?.();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(mocks.login).toHaveBeenCalledTimes(2);
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+});
+
+it('при потере трека во время очистки закрывает соединение после ответа, даже если пришёл новый трек', async () => {
+    await service.updatePresence(track);
+    await vi.advanceTimersByTimeAsync(6000);
+    let acknowledge!: () => void;
+    mocks.clearActivity.mockReturnValueOnce(new Promise<void>(resolve => { acknowledge = resolve; }));
+    const paused = service.updatePresence({ ...track, isPlaying: false });
+    service.clearActivity();
+    await service.updatePresence(track);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+    acknowledge();
+    await paused;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    expect(mocks.login).toHaveBeenCalledTimes(2);
+    expect(mocks.setActivity).toHaveBeenCalledTimes(2);
+});
+
+it.each(['dispose', 'clearActivity'] as const)('закрывает соединение, если %s совпадает с подтверждением очистки', async (method) => {
+    await service.updatePresence(track);
+    const clearing = service.updatePresence({ ...track, isPlaying: false });
+    for (let turn = 0; turn < 4; turn++) await Promise.resolve();
+    await service[method]();
+    await clearing;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+    expect(service.isConnected()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+});
+
 it('пауза в 2:16 сразу очищает карточку 2:35, даже если обычное обновление уже отложено', async () => {
     const playing = { ...track, elapsed: '2:16', duration: '2:35' };
     await service.updatePresence(playing);
     await service.updatePresence({ ...playing, title: 'Updated' });
     await service.updatePresence({ ...playing, isPlaying: false });
     expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
-    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    expect(mocks.destroy).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(20000);
     expect(mocks.setActivity).toHaveBeenCalledTimes(1);
 });
@@ -247,7 +361,7 @@ it('метаданные непосредственно перед паузой 
     await service.updatePresence({ ...playing, isPlaying: false });
     await vi.advanceTimersByTimeAsync(19000);
     expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
-    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    expect(mocks.destroy).not.toHaveBeenCalled();
     expect(mocks.setActivity).toHaveBeenCalledTimes(1);
 });
 
@@ -271,7 +385,8 @@ it('ограничивает время очистки, не повторяет 
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const playing = { ...track, elapsed: '2:16', duration: '2:35' };
     await service.updatePresence(playing);
-    mocks.clearActivity.mockReturnValueOnce(new Promise<void>(() => {}));
+    let acknowledge!: () => void;
+    mocks.clearActivity.mockReturnValueOnce(new Promise<void>(resolve => { acknowledge = resolve; }));
     const paused = service.updatePresence({ ...playing, isPlaying: false });
     for (let index = 0; index < 20; index++) void service.updatePresence({ ...playing, isPlaying: false });
     expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
@@ -290,6 +405,7 @@ it('ограничивает время очистки, не повторяет 
     expect(mocks.setActivity).toHaveBeenLastCalledWith(expect.objectContaining({
         startTimestamp: restartedAt - 136000, endTimestamp: restartedAt + 19000,
     }));
+    acknowledge();
     const soughtAt = Date.now();
     await service.updatePresence({ ...playing, elapsed: '0:40' });
     await vi.advanceTimersByTimeAsync(PRESENCE_INTERVAL_MS);
@@ -299,6 +415,19 @@ it('ограничивает время очистки, не повторяет 
     }));
     expect(mocks.login).toHaveBeenCalledTimes(2);
     expect(mocks.destroy).toHaveBeenCalledTimes(1);
+});
+
+it('закрывает соединение сразу после ошибки очистки и повторно её не отправляет', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await service.updatePresence(track);
+    mocks.clearActivity.mockRejectedValueOnce(new Error('Ошибка Discord'));
+    const paused = { ...track, isPlaying: false };
+    await service.updatePresence(paused);
+    await service.updatePresence(paused);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+    expect(mocks.destroy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
 });
 
 it('заголовок остаётся SoundCloud, когда в строке статуса выбрано название приложения', async () => {
@@ -380,6 +509,23 @@ describe('шаблоны, инкогнито и стоп-листы', () => {
         settings.set('discordHiddenGenres', 'techno');
         custom.refresh();
         expect(custom.preview().hidden).toBeNull();
+    });
+
+    it.each([
+        ['discordIncognito', true],
+        ['discordRichPresence', false],
+        ['discordHiddenArtists', 'Artist'],
+        ['discordHiddenGenres', 'cold wave'],
+    ] as const)('настройка %s сразу закрывает оставленное на паузе соединение', async (key, value) => {
+        await custom.updatePresence(track, meta);
+        await custom.updatePresence({ ...track, isPlaying: false });
+        expect(mocks.destroy).not.toHaveBeenCalled();
+        settings.set(key, value);
+        custom.refresh();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mocks.destroy).toHaveBeenCalledTimes(1);
+        expect(mocks.clearActivity).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
     });
 });
 

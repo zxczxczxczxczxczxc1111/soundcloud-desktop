@@ -7,6 +7,53 @@ use url::Url;
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 pub type Settings = BTreeMap<String, Value>;
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShuffleMode {
+    Off,
+    On,
+    Order,
+    Shuffle,
+    Smart,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlaybackModes {
+    pub user: u64,
+    pub track: String,
+    pub token: String,
+    pub shuffle: Option<ShuffleMode>,
+    pub repeat: Option<RepeatMode>,
+}
+
+impl PlaybackModes {
+    pub fn clean(mut self) -> Option<Self> {
+        if self.user > MAX_SAFE_INT
+            || self.token.len() != 36
+            || !self.token.bytes().enumerate().all(|(index, ch)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    ch == b'-'
+                } else {
+                    ch.is_ascii_hexdigit()
+                }
+            })
+        {
+            return None;
+        }
+        self.track = soundcloud_url(&self.track, 2)?;
+        Some(self)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteState {

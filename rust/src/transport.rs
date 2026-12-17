@@ -44,11 +44,18 @@ use wry::{WebView, WebViewExtWindows};
 
 use crate::{
     browser, panel, performance,
-    site_state::{valid_setting, Settings, SiteState, TrackInfo, TrackMeta, MAX_SAFE_INT},
+    site_state::{
+        valid_setting, PlaybackModes, Settings, SiteState, TrackInfo, TrackMeta, MAX_SAFE_INT,
+    },
     update, HostEvent,
 };
 
 pub const MAX_BODY: usize = 12 * 1024 * 1024;
+pub(crate) const TASKBAR_COVER_SIDE: usize = 256;
+pub(crate) const TASKBAR_COVER_BYTES: usize = TASKBAR_COVER_SIDE * TASKBAR_COVER_SIDE * 4;
+const TASKBAR_COVER_BASE64_LEN: usize = TASKBAR_COVER_BYTES.div_ceil(3) * 4;
+const MAX_DESKTOP_MESSAGE: usize = 32_768;
+const MAX_COVER_MESSAGE: usize = TASKBAR_COVER_BASE64_LEN + 4096;
 const MAX_PENDING: usize = 16;
 const MAX_INCOGNITO_PENDING: usize = 16;
 const MAX_BYTES: usize = 2 * MAX_BODY;
@@ -343,13 +350,6 @@ enum DesktopMessage<'a> {
         nonce: &'a str,
         link: String,
     },
-    Cover {
-        nonce: &'a str,
-        user: u64,
-        track: String,
-        artwork: String,
-        pixels: &'a str,
-    },
     History {
         nonce: &'a str,
     },
@@ -361,11 +361,40 @@ enum DesktopMessage<'a> {
         nonce: &'a str,
         signal: crate::visibility::PlaybackSignal,
     },
+    #[serde(rename = "playbackModes")]
+    PlaybackModes {
+        nonce: &'a str,
+        user: u64,
+        track: String,
+        token: String,
+        shuffle: Option<crate::site_state::ShuffleMode>,
+        repeat: Option<crate::site_state::RepeatMode>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CoverKind {
+    Cover,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopCover<'a> {
+    desktop: CoverKind,
+    nonce: &'a str,
+    user: u64,
+    track: String,
+    artwork: String,
+    pixels: &'a str,
 }
 
 fn site_event(message: &str, expected: &str, generation: u64, url: String) -> Option<HostEvent> {
-    if expected.is_empty() || message.len() > 32_768 {
+    if expected.is_empty() {
         return None;
+    }
+    if message.len() > MAX_DESKTOP_MESSAGE {
+        return cover_event(message, expected, generation, url);
     }
     match serde_json::from_str(message).ok()? {
         DesktopMessage::PlaybackWake { nonce, signal } if nonce == expected => {
@@ -375,6 +404,25 @@ fn site_event(message: &str, expected: &str, generation: u64, url: String) -> Op
                 signal,
             })
         }
+        DesktopMessage::PlaybackModes {
+            nonce,
+            user,
+            track,
+            token,
+            shuffle,
+            repeat,
+        } if nonce == expected => Some(HostEvent::PlaybackModes {
+            generation,
+            url,
+            modes: PlaybackModes {
+                user,
+                track,
+                token,
+                shuffle,
+                repeat,
+            }
+            .clean()?,
+        }),
         DesktopMessage::State {
             nonce,
             user,
@@ -407,27 +455,6 @@ fn site_event(message: &str, expected: &str, generation: u64, url: String) -> Op
         {
             Some(HostEvent::ExternalLink(link))
         }
-        DesktopMessage::Cover {
-            nonce,
-            user,
-            track,
-            artwork,
-            pixels,
-        } if nonce == expected => {
-            use base64::{engine::general_purpose::STANDARD, Engine};
-            let rgba = STANDARD.decode(pixels).ok()?;
-            if rgba.len() != 64 * 64 * 4 || artwork.is_empty() || track.is_empty() {
-                return None;
-            }
-            Some(HostEvent::Cover {
-                generation,
-                url,
-                user,
-                track,
-                artwork,
-                rgba: rgba.into(),
-            })
-        }
         DesktopMessage::History { nonce } if nonce == expected => {
             Some(HostEvent::SiteHistory { generation, url })
         }
@@ -436,6 +463,41 @@ fn site_event(message: &str, expected: &str, generation: u64, url: String) -> Op
         }
         _ => None,
     }
+}
+
+fn cover_event(message: &str, expected: &str, generation: u64, url: String) -> Option<HostEvent> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    if !(TASKBAR_COVER_BASE64_LEN..=MAX_COVER_MESSAGE).contains(&message.len()) {
+        return None;
+    }
+    let DesktopCover {
+        desktop: CoverKind::Cover,
+        nonce,
+        user,
+        track,
+        artwork,
+        pixels,
+    } = serde_json::from_str(message).ok()?;
+    if nonce != expected
+        || !(1..=512).contains(&track.len())
+        || !(1..=512).contains(&artwork.len())
+        || pixels.len() != TASKBAR_COVER_BASE64_LEN
+    {
+        return None;
+    }
+    let rgba = STANDARD.decode(pixels).ok()?;
+    if rgba.len() != TASKBAR_COVER_BYTES {
+        return None;
+    }
+    Some(HostEvent::Cover {
+        generation,
+        url,
+        user,
+        track,
+        artwork,
+        rgba: rgba.into(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -1570,6 +1632,73 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_modes_are_strict_and_bound_to_the_source_document() {
+        use crate::site_state::{RepeatMode, ShuffleMode};
+
+        let url = "https://soundcloud.com/discover";
+        let track = "https://soundcloud.com/artist/song";
+        let message = serde_json::json!({"desktop":"playbackModes", "nonce":"key", "user":0, "track":track,
+            "token":"12345678-1234-1234-1234-123456789012", "shuffle":"smart", "repeat":"one"});
+        let parse = |value: &Value| site_event(&value.to_string(), "key", 41, url.into());
+        assert!(
+            matches!(parse(&message), Some(HostEvent::PlaybackModes { generation: 41, url: source, modes })
+            if source == url && modes.track == track && modes.user == 0
+                && modes.shuffle == Some(ShuffleMode::Smart) && modes.repeat == Some(RepeatMode::One))
+        );
+        for (field, invalid) in [
+            ("shuffle", serde_json::json!(true)),
+            ("repeat", serde_json::json!("two")),
+            ("token", serde_json::json!("bad")),
+            ("nonce", serde_json::json!("wrong")),
+            ("user", serde_json::json!(MAX_SAFE_INT + 1)),
+            (
+                "track",
+                serde_json::json!("https://soundcloud.com/artist/song/s-private"),
+            ),
+            ("unknown", serde_json::json!(false)),
+        ] {
+            let mut bad = message.clone();
+            bad[field] = invalid;
+            assert!(parse(&bad).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn taskbar_cover_has_its_own_message_bound_and_requires_exact_rgba_length() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let url = "https://soundcloud.com/discover";
+        let track = "https://soundcloud.com/artist/song";
+        let artwork = "https://i1.sndcdn.com/artworks-song-large.jpg";
+        let data = vec![19; TASKBAR_COVER_BYTES];
+        let mut message = serde_json::json!({"desktop":"cover", "nonce":"key", "user":17,
+            "track":track, "artwork":artwork, "pixels":STANDARD.encode(&data)});
+        let raw = message.to_string();
+        assert!(raw.len() > MAX_DESKTOP_MESSAGE && raw.len() < MAX_BODY);
+        assert!(
+            matches!(site_event(&raw, "key", 41, url.into()), Some(HostEvent::Cover {
+            generation: 41, url: source, user: 17, track: current, artwork: art, rgba,
+        }) if source == url && current == track && art == artwork && rgba.as_ref() == data.as_slice())
+        );
+        let parse = |raw: &str| site_event(raw, "key", 41, url.into());
+        assert!(site_event(&raw, "wrong", 41, url.into()).is_none());
+        assert!(parse(&(raw + &" ".repeat(MAX_COVER_MESSAGE))).is_none());
+        let wake = r#"{"desktop":"playbackWake","nonce":"key","signal":"pause"}"#;
+        assert!(parse(&(wake.to_owned() + &" ".repeat(TASKBAR_COVER_BASE64_LEN))).is_none());
+        // Base64 padding lets oversized images pass the encoded-length check.
+        for size in [
+            TASKBAR_COVER_BYTES - 1,
+            TASKBAR_COVER_BYTES + 1,
+            TASKBAR_COVER_BYTES + 2,
+        ] {
+            message["pixels"] = STANDARD.encode(vec![19; size]).into();
+            assert!(parse(&message.to_string()).is_none());
+        }
+        message["pixels"] = "!".repeat(TASKBAR_COVER_BASE64_LEN).into();
+        assert!(parse(&message.to_string()).is_none());
+    }
 
     #[test]
     fn playback_wake_keeps_the_document_scope_and_requires_the_nonce() {

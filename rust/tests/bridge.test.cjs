@@ -7,6 +7,7 @@ const test = require('node:test');
 const requireDesktop = createRequire(path.join(__dirname, '../../package.json'));
 const { JSDOM } = requireDesktop('jsdom');
 const script = fs.readFileSync(path.join(__dirname, '../src/bridge.js'), 'utf8');
+const desktop = fs.readFileSync(path.join(__dirname, '../src/desktop.js'), 'utf8');
 
 const player = `
 <div class="playControls">
@@ -32,7 +33,7 @@ const player = `
   <div class="playControls__queue" style="opacity:0"></div>
 </div>`;
 
-function fixture(t, { markup = player, qa = false, snapshot = null, mountFailure = false, renderFailure = false } = {}) {
+function fixture(t, { markup = player, qa = false, snapshot = null, mountFailure = false, renderFailure = false, host = false } = {}) {
     const dom = new JSDOM(`<!doctype html><html class="theme-light"><body class="theme-light">${markup}</body></html>`, {
         url: 'https://soundcloud.com/artist/first', runScripts: 'outside-only', pretendToBeVisual: true,
     });
@@ -47,6 +48,7 @@ function fixture(t, { markup = player, qa = false, snapshot = null, mountFailure
     window.setTimeout = (fn, delay) => { timers.set(++timerId, { fn, at: at + delay }); return timerId; };
     window.clearTimeout = id => timers.delete(id);
     window.TextDecoder = TextDecoder;
+    window.TextEncoder = TextEncoder;
     window.fetch = (url, options) => new Promise(resolve => requests.push({ url, options, resolve }));
     window.console.warn = () => {};
     window.HTMLElement.prototype.getBoundingClientRect = function () {
@@ -85,12 +87,17 @@ function fixture(t, { markup = player, qa = false, snapshot = null, mountFailure
         });
         return { destroy() { destroyed++; unsubscribe(); panel.remove(); } };
     };
+    const messages = [];
+    if (host) window.chrome = { webview: { postMessage: value => messages.push(JSON.parse(value)), addEventListener() {} } };
     window.eval(`const VOLNA_QA = ${qa}; const VOLNA_HTML = '', VOLNA_CSS = '';
         const createQueue = () => window.fakeQueue, mountPlayer = window.fakeMount;
-        ${script}; window.bindMode = scBindLibraryMode; window.setWindowHidden = scSetWindowHidden;`);
+        ${script}; window.bindMode = scBindLibraryMode; window.setWindowHidden = scSetWindowHidden;
+        ${!host ? '' : `const SC_NONCE = 'test', scSettings = () => ({});
+            const scMatchesPlaybackOwner = owner => window.fixtureOwner === owner;
+            ${desktop}; window.sendTrack = scPlaybackUpdate;`}`);
     const wake = () => window.navigation.dispatchEvent(new window.Event('currententrychange'));
     return {
-        window, q, deck, requests, queueLog, wake, api: window.__volnaPlayer,
+        window, q, deck, requests, queueLog, wake, messages, api: window.__volnaPlayer,
         state: () => deck?.getState(), destroyed: () => destroyed,
         setQueue(value) { nextSnapshot = value; },
         advance(ms) { at += ms; wake(); },
@@ -112,6 +119,202 @@ const snapshot = Object.freeze({
         { id: 22, title: 'Second', artist: 'Artist', path: '/artist/second', duration: 200, cover: '', waveform: '' },
         { id: 23, title: 'Never expose this', artist: 'Do not show', path: '', duration: 300, cover: '', waveform: '' },
     ]),
+});
+
+test('Windows uses the main player modes while paused, playing or hidden, including QA guests', async t => {
+    const { window, q, deck, state, messages, queueLog, runTimers } = fixture(t, { host: true, qa: true, snapshot });
+    const latest = () => messages.findLast(({ desktop }) => desktop === 'playbackModes');
+    const click = (name, data = latest()) => window.__scDesktop.control(name, data, 'test');
+    const send = (isPlaying, elapsed) => window.sendTrack(0, 'soundcloud:track-update', { url: 'https://soundcloud.com/artist/first', isPlaying, elapsed });
+    const modes = () => [latest().shuffle, latest().repeat];
+    window.fixtureOwner = 0;
+    const shuffle = q('.shuffleControl'), repeat = q('.repeatControl');
+    let shuffleClicks = 0;
+    shuffle.onclick = () => { shuffleClicks++; shuffle.classList.toggle('m-shuffling'); };
+    repeat.onclick = () => {
+        repeat.className = 'repeatControl ' + (repeat.matches('.m-one') ? 'm-all' : repeat.matches('.m-all') ? 'm-none' : 'm-one');
+    };
+    send(false);
+    assert.deepEqual(modes(), ['off', 'off']);
+    const old = latest();
+    assert(deck.toggleShuffle());
+    await Promise.resolve();
+    assert.deepEqual(modes(), ['on', 'off']);
+    assert(!click('shuffle', old));
+
+    let hidden = true;
+    Object.defineProperty(window.document, 'hidden', { get: () => hidden });
+    window.setWindowHidden(true);
+    const stateMessages = messages.filter(message => message.desktop === 'state').length;
+    const queueReads = queueLog.length;
+    const panel = q('#volna-player');
+    assert(panel.hidden);
+    const shown = latest();
+    assert(click('repeat', shown));
+    assert(click('shuffle', shown));
+    assert(!click('repeat', shown));
+    assert(!click('shuffle', shown));
+    assert.equal(latest().token, shown.token);
+    assert.deepEqual(modes(), ['off', 'one']);
+    for (const mode of ['all', 'off', 'one', 'all', 'off']) {
+        assert(click('repeat'));
+        assert.deepEqual(modes(), ['off', mode]);
+    }
+    assert.equal(shuffleClicks, 2);
+    assert.deepEqual(modes(), ['off', 'off']);
+
+    let order = 'order';
+    window.bindMode({ read: () => order, cycle: current => {
+        assert.equal(current, order);
+        order = { order: 'shuffle', shuffle: 'smart', smart: 'order' }[order];
+        return true;
+    } });
+    await Promise.resolve();
+    assert.deepEqual(modes(), ['order', 'off']);
+    for (const mode of ['shuffle', 'smart', 'order']) {
+        assert(click('shuffle'));
+        assert.deepEqual(modes(), [mode, 'off']);
+    }
+    assert.equal(shuffleClicks, 2);
+    assert.equal(messages.filter(message => message.desktop === 'state').length, stateMessages);
+    assert(!messages.some(message => message.desktop === 'playbackWake' || message.desktop === 'cover'));
+
+    let layouts = 0;
+    const rects = window.HTMLElement.prototype.getClientRects;
+    window.HTMLElement.prototype.getClientRects = function () { layouts++; return rects.call(this); };
+    runTimers(1000);
+    await Promise.resolve();
+    layouts = 0;
+    const progress = q('.playbackTimeline__progressWrapper');
+    const clock = q('.playbackTimeline__timePassed span');
+    const initialModes = latest();
+    const initialStateCount = messages.filter(message => message.desktop === 'state').length;
+    const started = Date.now();
+    let seconds = 0;
+    window.Date.now = () => started + 1000 * seconds;
+    for (let second = 1; second <= 30; second++) {
+        seconds = second;
+        progress.style.width = `${second}%`;
+        clock.textContent = `0:${String(second).padStart(2, '0')}`;
+        send(true, clock.textContent);
+        await Promise.resolve();
+    }
+    assert.equal(layouts, 0);
+    assert.equal(latest(), initialModes);
+    assert.equal(messages.filter(message => message.desktop === 'state').length, initialStateCount + 30);
+    assert.equal(queueLog.length, queueReads);
+    assert(panel.hidden);
+
+    send(true);
+    hidden = false; // WebView проснулся, само окно ещё свёрнуто.
+    window.document.dispatchEvent(new window.Event('visibilitychange'));
+    assert(click('repeat'));
+    assert(panel.hidden);
+    window.setWindowHidden(false);
+    assert.equal(state().libraryMode, 'order');
+    assert.equal(state().repeat, 'one');
+});
+
+test('taskbar rejects missing and displaced controls, navigation, auth, ads and a replaced owner', async t => {
+    const { window, q, go, messages } = fixture(t, { host: true });
+    const latest = () => messages.findLast(({ desktop }) => desktop === 'playbackModes');
+    const repeat = q('.repeatControl'), root = q('.playControls');
+    const click = data => window.__scDesktop.control('repeat', data ?? latest(), 'test');
+    let clicks = 0;
+    repeat.onclick = () => clicks++;
+    window.fixtureOwner = 11;
+    window.sendTrack(11, 'soundcloud:track-update', { url: 'https://soundcloud.com/artist/first' });
+    window.setWindowHidden(true);
+    await Promise.resolve();
+    const first = latest();
+    for (const suffix of ['/login', '/artist/first/s-private', '/artist/first?sig=x', '/discover']) {
+        go(suffix);
+        assert(!click(first));
+    }
+    go('/artist/first');
+    await Promise.resolve();
+    assert(!click(first));
+    window.fixtureOwner = 12;
+    assert(!click());
+    window.fixtureOwner = 11;
+    root.setAttribute('data-ad-state', 'playing');
+    assert(!click());
+    await Promise.resolve();
+    assert.equal(latest().repeat, null);
+    root.removeAttribute('data-ad-state');
+    await Promise.resolve();
+    assert.equal(latest().repeat, 'off');
+    const adBadge = window.document.createElement('span');
+    adBadge.className = 'playControls__adBadge';
+    root.append(adBadge);
+    await Promise.resolve();
+    assert.equal(latest().repeat, null);
+    adBadge.classList.remove('playControls__adBadge');
+    await Promise.resolve();
+    assert.equal(latest().repeat, 'off');
+    repeat.classList.remove('repeatControl');
+    await Promise.resolve();
+    assert.equal(latest().repeat, null);
+    repeat.classList.add('repeatControl');
+    await Promise.resolve();
+    assert.equal(latest().repeat, 'off');
+    root.setAttribute('data-ad-state', 'playing');
+    window.sendTrack(11, 'soundcloud:track-update', { url: 'https://soundcloud.com/artist/first' });
+    assert.equal(messages.findLast(message => message.desktop === 'state').track, null);
+    root.removeAttribute('data-ad-state');
+    assert(!click());
+    window.sendTrack(11, 'soundcloud:track-update', { url: 'https://soundcloud.com/artist/first' });
+    assert.equal(latest().repeat, 'off');
+    const field = window.document.createElement('input');
+    field.type = 'email';
+    window.document.body.append(field);
+    field.focus();
+    assert.equal(latest().repeat, null);
+    assert(!click());
+    field.blur();
+    await Promise.resolve();
+    assert.equal(latest().repeat, 'off');
+    const consent = window.document.createElement('div');
+    consent.id = 'onetrust-banner-sdk';
+    consent.hidden = true;
+    window.document.body.append(consent);
+    await Promise.resolve();
+    consent.hidden = false;
+    await Promise.resolve();
+    assert.equal(latest().repeat, null);
+    consent.setAttribute('aria-hidden', 'true');
+    await Promise.resolve();
+    assert.equal(latest().repeat, 'off');
+    repeat.disabled = true;
+    assert(!click());
+    await Promise.resolve();
+    assert.equal(latest().repeat, null);
+    repeat.remove();
+    await Promise.resolve();
+    assert(!click());
+    assert.equal(clicks, 0);
+});
+
+test('a delayed repeat click does not block shuffle or run twice before the site updates', async t => {
+    const { window, q, messages } = fixture(t, { host: true });
+    const repeat = q('.repeatControl'), shuffle = q('.shuffleControl');
+    const latest = () => messages.findLast(({ desktop }) => desktop === 'playbackModes');
+    const click = (name, data = latest()) => window.__scDesktop.control(name, data, 'test');
+    let repeatClicks = 0;
+    repeat.onclick = () => repeatClicks++;
+    shuffle.onclick = () => shuffle.classList.add('m-shuffling');
+    window.fixtureOwner = 0;
+    window.sendTrack(0, 'soundcloud:track-update', { url: 'https://soundcloud.com/artist/first' });
+    const shown = latest();
+    assert(click('repeat', shown));
+    assert(click('shuffle', shown));
+    assert(!click('repeat'));
+    assert.equal(repeatClicks, 1);
+    repeat.classList.add('m-one');
+    await Promise.resolve();
+    assert(!click('repeat', shown));
+    assert(click('repeat'));
+    assert.equal(repeatClicks, 2);
 });
 
 test('a playback wake keeps the player panel and its sampling stopped until the window returns', t => {

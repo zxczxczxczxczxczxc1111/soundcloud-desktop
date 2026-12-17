@@ -56,9 +56,9 @@ use windows_sys::Win32::UI::{
 use wry::{WebContext, WebView};
 
 #[cfg(not(feature = "qa"))]
-const TITLE: &str = "SoundCloud Desktop";
+const TITLE: &str = "SoundCloud";
 #[cfg(feature = "qa")]
-const TITLE: &str = "SoundCloud Desktop · Беззвучная проверка";
+const TITLE: &str = "SoundCloud · Беззвучная проверка";
 
 enum HostEvent {
     NavigationStarted(u64),
@@ -105,6 +105,11 @@ enum HostEvent {
         generation: u64,
         url: String,
         signal: visibility::PlaybackSignal,
+    },
+    PlaybackModes {
+        generation: u64,
+        url: String,
+        modes: site_state::PlaybackModes,
     },
     Cover {
         generation: u64,
@@ -669,6 +674,13 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     network_page.update(browser::NetworkPage::session_seen);
                     access.proxy_recovery = false;
                     desktop.update_site(&access, &tray, url, sync, *state);
+                }
+                HostEvent::PlaybackModes { generation: source, url, modes }
+                    if closing.is_none()
+                        && source == current
+                        && webview.url().is_ok_and(|current| current == url) =>
+                {
+                    desktop.playback_modes(&access, &url, modes);
                 }
                 HostEvent::PlaybackWake { generation: source, url, signal }
                     if closing.is_none()
@@ -1319,7 +1331,7 @@ fn main() {
             if tray::request_existing(instance, link.as_deref()) {
                 Ok(())
             } else {
-                Err("Профиль занят другим экземпляром SoundCloud Desktop.".into())
+                Err("Профиль занят другим экземпляром SoundCloud.".into())
             }
         }
     });
@@ -1347,8 +1359,8 @@ fn announce_recovery() {
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
-            w!("Обновление не установлено. SoundCloud Desktop откроется заново."),
-            w!("SoundCloud Desktop"),
+            w!("Обновление не установлено. SoundCloud откроется заново."),
+            w!("SoundCloud"),
             MB_ICONERROR,
         );
     }

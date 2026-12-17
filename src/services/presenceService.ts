@@ -15,6 +15,7 @@ const START_DRIFT_MS = 2000;
 const RPC_CONNECT_MS = 10000;
 const RPC_UPDATE_MS = 5000;
 const RPC_CLOSE_MS = 1000;
+const RPC_IDLE_MS = 30000;
 export const GITHUB_REPOSITORY_URL = 'https://github.com/zxczxczxczxczxczxc1111/soundcloud-desktop';
 export const GITHUB_ICON_URL = 'https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png';
 /** Ассет приложения Discord: логотип вместо обложки, когда картинки нет */
@@ -116,6 +117,25 @@ interface PresenceConnection {
     payload?: string;
 }
 
+function rpcIsConnected(rpc: DiscordClient): boolean {
+    return rpc.isConnected && rpc.transport.isOpen !== false;
+}
+
+function stopSdkTimer(timer: unknown): void {
+    if (typeof timer === 'object' && timer !== null && 'hasRef' in timer && typeof timer.hasRef === 'function' &&
+        Symbol.dispose in timer) {
+        const dispose = timer[Symbol.dispose];
+        if (typeof dispose === 'function') dispose.call(timer);
+    }
+}
+
+function stopClosedIpcTimers({ transport }: DiscordClient): void {
+    if (transport.isOpen !== false) return;
+    // В discord-rpc 1.5.1 закрытие уже потерянного сокета пропускает остановку этих двух таймеров.
+    if ('heartbeatTimer' in transport) stopSdkTimer(transport.heartbeatTimer);
+    if ('timeoutTimer' in transport) stopSdkTimer(transport.timeoutTimer);
+}
+
 async function waitForRpc<T>(request: Promise<T>, delay: number, signal?: AbortSignal): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let abort: (() => void) | undefined;
@@ -144,8 +164,9 @@ export class PresenceService {
     private latest: { track: TrackInfo; observedAt: number } | null = null;
     private meta: TrackMeta | null = null;
     private timer: ReturnType<typeof setTimeout> | null = null;
+    private idleTimer: ReturnType<typeof setTimeout> | null = null;
     private running: Promise<void> | null = null;
-    private retiring: Promise<void> | null = null;
+    private retiring: { reuse: boolean; done: Promise<void> } | null = null;
     private disposed = false;
     private revision = 0;
     private lastSentAt = -Infinity;
@@ -195,6 +216,18 @@ export class PresenceService {
         if (this.timer) clearTimeout(this.timer);
         this.timer = null;
     }
+    private scheduleIdleClose(connection: PresenceConnection): void {
+        if (this.idleTimer) return;
+        this.idleTimer = setTimeout(() => {
+            this.idleTimer = null;
+            if (this.connection === connection && !this.activity()) void this.retire();
+        }, RPC_IDLE_MS);
+        this.idleTimer.unref?.();
+    }
+    private stopIdleTimer(): void {
+        if (this.idleTimer) clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+    }
     private smallBadge(): Pick<SetActivity, 'smallImageKey' | 'smallImageText' | 'smallImageUrl'> {
         if (this.store.get('displayGithubLink', true) === true) {
             return { smallImageKey: GITHUB_ICON_URL, smallImageText: this.translationService.translate('githubBadge'), smallImageUrl: GITHUB_REPOSITORY_URL };
@@ -224,21 +257,21 @@ export class PresenceService {
         if (meta && genres.some((genre) => trackMatchesGenre({ id: meta.id, genre: meta.genre, tag_list: meta.tags }, genreKeys(genre)))) return 'genre';
         return null;
     }
-    private evaluate(): { activity: SetActivity | null } & PresencePreview {
+    private evaluate(): { activity: SetActivity | null; reuse?: boolean } & PresencePreview {
         if (this.store.get('discordRichPresence') !== true) return { activity: null, card: null, hidden: 'off' };
         if (this.store.get('discordIncognito', false) === true) return { activity: null, card: null, hidden: 'incognito' };
         const latest = this.latest;
-        // На паузе статус не транслируется.
-        if (!latest || !latest.track.isPlaying || !latest.track.title || !latest.track.author) return { activity: null, card: null, hidden: 'idle' };
+        if (!latest || !latest.track.title || !latest.track.author) return { activity: null, card: null, hidden: 'idle' };
         const { track, observedAt } = latest;
         const elapsed = Math.max(0, seconds(track.elapsed));
         const rawDuration = seconds(track.duration);
         const duration = rawDuration < 0 ? elapsed - rawDuration : rawDuration;
-        if (duration <= 0) return { activity: null, card: null, hidden: 'idle' };
         const normalized = normalizeTrackInfo(track.title, track.author, this.store.get('trackParserEnabled', true) === true);
         // Сведения со страницы годятся, только если они про этот же трек
         const meta = this.meta && sameTrack(this.meta.url, track.url) ? this.meta : null;
         const hidden = this.hiddenBy(track, normalized.artist, meta);
+        // На паузе карточка исчезает, но здоровое соединение можно оставить на короткое время.
+        if (!track.isPlaying || duration <= 0) return { activity: null, card: null, hidden: 'idle', reuse: !!track.url && !hidden };
         if (hidden) return { activity: null, card: null, hidden };
         const language = this.language();
         const values: Record<string, string> = {
@@ -300,12 +333,14 @@ export class PresenceService {
     }
     private async reconcile(): Promise<void> {
         if (this.disposed) return;
-        if (!this.activity()) {
+        const { activity, reuse } = this.evaluate();
+        if (!activity) {
             this.started = null;
             this.stopTimer();
-            await this.retire();
+            await this.retire(reuse);
             return;
         }
+        this.stopIdleTimer();
         if (this.timer || this.retiring) return;
         if (this.running) return this.running;
         const delay = this.lastSentAt + PRESENCE_INTERVAL_MS - Date.now();
@@ -332,13 +367,13 @@ export class PresenceService {
         rpc.transport.on('open', () => {
             if (this.connection === connection) return;
             // IPC.connect ещё может открыть сокет после отмены login. Даём ему установить таймеры, затем закрываем их вместе с сокетом.
-            queueMicrotask(() => {
-                if (rpc.transport.isOpen) void this.destroy(rpc);
-            });
+            queueMicrotask(() => { void this.destroy(rpc); });
         });
         rpc.on('disconnected', () => {
+            stopClosedIpcTimers(rpc);
             if (this.connection !== connection || this.disposed) return;
             this.connection = null;
+            this.stopIdleTimer();
             connection.abort.abort();
             if (this.activity()) this.retry();
         });
@@ -347,10 +382,17 @@ export class PresenceService {
     }
     private async send(): Promise<void> {
         let connection = this.connection;
+        // При закрытии сокета Discord SDK может не послать disconnected. Такой клиент нельзя повторно подключить.
+        if (connection && !this.isConnected()) {
+            await this.retire();
+            return;
+        }
         try {
-            connection ??= this.openConnection();
+            if (!connection) {
+                connection = this.openConnection();
+                await waitForRpc(connection.rpc.login(), RPC_CONNECT_MS, connection.abort.signal);
+            }
             const { rpc, abort } = connection;
-            if (!rpc.isConnected) await waitForRpc(rpc.login(), RPC_CONNECT_MS, abort.signal);
             if (this.disposed || this.connection !== connection) return;
             const activity = this.activity();
             if (!activity) {
@@ -359,10 +401,11 @@ export class PresenceService {
             }
             const payload = JSON.stringify(activity);
             if (payload === connection.payload) return;
-            if (!rpc.user) throw new Error('Пользователь Discord недоступен');
+            if (!this.isConnected() || !rpc.user) throw new Error('Соединение с Discord недоступно');
             // Считаем попытку отправки, даже если Discord не подтвердит её.
             this.lastSentAt = Date.now();
             connection.sent = true;
+            connection.payload = undefined;
             await waitForRpc(rpc.user.setActivity(activity), RPC_UPDATE_MS, abort.signal);
             if (this.connection !== connection || this.disposed) return;
             connection.payload = payload;
@@ -374,34 +417,69 @@ export class PresenceService {
             await this.retire();
         }
     }
-    private retire(): Promise<void> {
+    private retire(reuse = false): Promise<void> {
+        if (this.retiring) {
+            if (!reuse) this.retiring.reuse = false;
+            return this.retiring.done;
+        }
         const connection = this.connection;
-        if (!connection) return this.retiring ?? Promise.resolve();
+        if (!connection) return Promise.resolve();
+        const keep = reuse && rpcIsConnected(connection.rpc) && (connection.payload !== undefined || (!connection.sent && !this.running));
+        if (keep && !connection.sent) {
+            this.scheduleIdleClose(connection);
+            return Promise.resolve();
+        }
+        this.stopIdleTimer();
         this.connection = null;
-        connection.abort.abort();
+        if (!keep) connection.abort.abort();
         // Очистка идёт за уже отправленной активностью по тому же IPC, даже если её ответ ещё не пришёл.
-        const closing = this.closeConnection(connection).finally(() => {
-            this.retiring = null;
-            if (this.activity()) this.schedule(0);
-        });
-        this.retiring = closing;
-        return closing;
+        const retiring = {
+            reuse: keep,
+            done: (async () => {
+                try {
+                    const { rpc } = connection;
+                    const cleared = await this.clearConnection(connection);
+                    if (cleared && this.retiring?.reuse && rpcIsConnected(rpc)) {
+                        connection.sent = false;
+                        connection.payload = undefined;
+                        this.connection = connection;
+                        if (!this.activity()) this.scheduleIdleClose(connection);
+                        return;
+                    }
+                    connection.abort.abort();
+                    await this.destroy(rpc);
+                } finally {
+                    this.retiring = null;
+                    if (!this.disposed && this.activity()) this.schedule(0);
+                }
+            })(),
+        };
+        this.retiring = retiring;
+        return retiring.done;
     }
-    private async closeConnection({ rpc, sent }: PresenceConnection): Promise<void> {
-        if (sent && rpc.isConnected && rpc.user) {
+    private async clearConnection({ rpc, sent }: PresenceConnection): Promise<boolean> {
+        if (sent && rpcIsConnected(rpc) && rpc.user) {
             try {
                 await waitForRpc(rpc.user.clearActivity(), RPC_CLOSE_MS);
+                return true;
             } catch (error) {
                 console.warn('Discord: не подтвердил очистку активности:', error);
             }
         }
-        await this.destroy(rpc);
+        return false;
     }
     private async destroy(rpc: DiscordClient): Promise<void> {
         try {
             await waitForRpc(rpc.destroy(), RPC_CLOSE_MS);
         } catch (error) {
             console.warn('Discord: не удалось закрыть соединение:', error);
+        } finally {
+            stopClosedIpcTimers(rpc);
+            const client: object = rpc;
+            // Если IPC закрылся без события, штатный обработчик SDK завершит зависшие запросы и остановит их таймеры.
+            if (rpc.transport.isOpen === false && 'nonceMap' in client && client.nonceMap instanceof Map && client.nonceMap.size > 0) {
+                rpc.transport.emit('close', 'Closed by Discord');
+            }
         }
     }
     public updateDisplaySettings(smallIcon: boolean, buttons?: boolean): void {
@@ -414,7 +492,8 @@ export class PresenceService {
         this.refresh();
     }
     public isConnected(): boolean {
-        return this.connection?.rpc.isConnected ?? false;
+        const rpc = this.connection?.rpc;
+        return !!rpc && rpcIsConnected(rpc);
     }
     public clearActivity(): void {
         this.latest = null;

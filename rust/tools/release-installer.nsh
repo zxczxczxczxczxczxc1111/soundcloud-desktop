@@ -96,7 +96,7 @@
   SetErrorLevel 1
   Quit
 volna_location_ready:
-  WriteRegStr HKCU "${VOLNA_PROTOCOL}" "" "URL:SoundCloud Desktop"
+  WriteRegStr HKCU "${VOLNA_PROTOCOL}" "" "URL:SoundCloud"
   WriteRegStr HKCU "${VOLNA_PROTOCOL}" "URL Protocol" ""
   WriteRegStr HKCU "${VOLNA_PROTOCOL}\DefaultIcon" "" '"$INSTDIR\${PRODUCT_FILENAME}.exe",0'
   WriteRegStr HKCU "${VOLNA_PROTOCOL}\shell\open\command" "" '${VOLNA_OPEN_COMMAND}'
