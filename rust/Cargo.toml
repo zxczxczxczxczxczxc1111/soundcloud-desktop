@@ -2,6 +2,7 @@
 name = "volnaplayer"
 version = "0.17.4"
 edition = "2021"
+default-run = "volnaplayer"
 
 [features]
 qa = []

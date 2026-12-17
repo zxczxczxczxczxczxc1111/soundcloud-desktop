@@ -318,7 +318,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                         {
                             return false;
                         }
-                        transport::apply_update(installed, &config.storage, update::Mode::Manual,
+                        transport::apply_update(installed, &config.storage, update::Mode::Manual, desktop.update_appearance(current),
                             Instant::now() + Duration::from_secs(8)).is_ok_and(|helper| { helper.commit(); true })
                     });
                 let reply = if accepted { Ok(serde_json::json!({"accepted":true})) }
@@ -341,7 +341,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
             } else if acknowledged {
                 if let Some(installed) = config.installed.as_ref().filter(|installed| installed.pending(&config.storage)) {
                     if window_state.save().is_ok() && transport.finish_worker() {
-                        if let Ok(helper) = transport::apply_update(installed, &config.storage, update::Mode::Quit,
+                        if let Ok(helper) = transport::apply_update(installed, &config.storage, update::Mode::Quit, desktop.update_appearance(current),
                             Instant::now() + Duration::from_secs(8)) {
                             helper.commit();
                         }
@@ -374,7 +374,7 @@ fn run(mut config: Config) -> Result<RunExit, Box<dyn Error>> {
                     let prepared = if window_state.save().is_ok() {
                         startup.worker_stopped = true;
                         transport.finish_worker().then(|| {
-                            transport::apply_update(installed, &config.storage, update::Mode::Restart, update_until)
+                            transport::apply_update(installed, &config.storage, update::Mode::Restart, desktop.update_appearance(current), update_until)
                                 .ok()
                         }).flatten()
                     } else {

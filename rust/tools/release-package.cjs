@@ -1,5 +1,6 @@
 'use strict';
 
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, createPublicKey } = require('node:crypto');
@@ -14,6 +15,9 @@ const sourceExe = 'SoundCloudDesktop.exe';
 const targetExe = productName + '.exe';
 const packageMarker = 'rust-channel.json';
 const artifactName = 'soundcloud-desktop-${version}-setup-${arch}.${ext}';
+const rust = path.resolve(__dirname, '..');
+const windowsTarget = 'x86_64-pc-windows-msvc';
+const progressName = 'update-progress';
 
 function releaseMarker(version, publicKey, testOnly) {
     if (typeof version !== 'string' || version.length > 64 ||
@@ -78,6 +82,45 @@ function preparePayload(packageDir, destination, marker) {
     fs.writeFileSync(path.join(destination, 'SHA256SUMS'), sums);
 }
 
+function buildProgressWindow(work) {
+    const cargoTarget = path.resolve(rust, process.env.CARGO_TARGET_DIR || 'target');
+    const messages = execFileSync('cargo', [
+        '+stable-' + windowsTarget, 'build', '--bin', progressName, '--locked', '--offline', '--release',
+        '--message-format=json-render-diagnostics', '--target', windowsTarget, '--target-dir', cargoTarget,
+        '--no-default-features',
+    ], { cwd: rust, windowsHide: true, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'inherit'] });
+    const artifact = messages.trim().split(/\r?\n/).map(line => JSON.parse(line)).find(row =>
+        row.reason === 'compiler-artifact' && row.target?.name === progressName &&
+        row.target.kind?.includes('bin') && path.normalize(row.manifest_path ?? '') === path.join(rust, 'Cargo.toml'));
+    const file = artifact?.executable;
+    const expected = path.join(fs.realpathSync.native(cargoTarget), windowsTarget, 'release', progressName + '.exe');
+    if (typeof file !== 'string' || !path.isAbsolute(file) || !fs.lstatSync(file).isFile() ||
+        fs.realpathSync.native(file) !== expected) {
+        throw Error('Не найден исполняемый файл окна обновления из сборки Cargo');
+    }
+    const staged = path.join(work, progressName + '.exe');
+    fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL);
+    return staged;
+}
+
+function writeInstallerInclude(file, progressExe, { version, testOnly }) {
+    if (/["\r\n]/.test(progressExe)) throw Error('Недопустимый путь к окну обновления');
+    // Макрос раскрывается один раз. Вставленный им доллар не превращается в подстановку NSIS.
+    const literalPath = progressExe.replaceAll('$', () => '${VOLNA_LITERAL_DOLLAR}');
+    const progressMacros = fs.readFileSync(path.join(__dirname, 'update-progress.nsh'), 'utf8');
+    const releaseMacros = fs.readFileSync(path.join(__dirname, 'release-installer.nsh'), 'utf8');
+    fs.writeFileSync(file, [
+        testOnly ? '!define VOLNA_TEST_ONLY' : '',
+        `!define VOLNA_UPDATE_PROGRESS_VERSION "${version.split('-')[0]}"`,
+        '!define VOLNA_LITERAL_DOLLAR "$"',
+        '!macro VolnaEmbedProgress',
+        `  File /oname=$PLUGINSDIR\\update-progress.exe "${literalPath}"`,
+        '!macroend',
+        progressMacros, releaseMacros,
+    ].join('\n'));
+}
+
 function builderConfig(output, include, icon, electronVersion) {
     return {
         appId, productName, electronVersion, publish: null, npmRebuild: false, forceCodeSigning: false,
@@ -123,8 +166,7 @@ async function buildRelease({ packageDir, output, version, publicKey, testOnly }
         const prepackaged = path.join(work, 'payload');
         preparePayload(path.resolve(packageDir), prepackaged, marker);
         const include = path.join(work, 'release-installer.nsh');
-        const macros = fs.readFileSync(path.join(__dirname, 'release-installer.nsh'), 'utf8');
-        fs.writeFileSync(include, (testOnly ? '!define VOLNA_TEST_ONLY\n' : '') + macros);
+        writeInstallerInclude(include, buildProgressWindow(work), marker);
         const { description, author } = require(path.join(desktop, 'package.json'));
         fs.writeFileSync(path.join(work, 'package.json'), JSON.stringify({ name, version, description, author }));
         const electronVersion = require(path.join(desktop, 'node_modules/electron/package.json')).version;

@@ -1394,6 +1394,7 @@ pub fn apply_update(
     installed: &update::Installed,
     storage: &Path,
     mode: update::Mode,
+    appearance: update::Appearance,
     deadline: Instant,
 ) -> io::Result<PreparedUpdate> {
     let failed = || io::Error::other("update-install-failed");
@@ -1407,6 +1408,15 @@ pub fn apply_update(
     let node = runtime::bundled(&installed.package)?;
     let mut helper = Command::new(&node.path);
     helper.env_clear();
+    // Установщик работает уже после выхода клиента. Передаём только настройки окна, без доступа к профилю.
+    helper.env(
+        "SC_UPDATE_UI_LANG",
+        if appearance.english { "en" } else { "ru" },
+    );
+    helper.env(
+        "SC_UPDATE_REDUCE_MOTION",
+        if appearance.reduce_motion { "1" } else { "0" },
+    );
     for key in [
         "SystemRoot",
         "SystemDrive",

@@ -36,6 +36,43 @@
   !endif
 !macroend
 
+!ifndef BUILD_UNINSTALLER
+  !macro customInit
+    !insertmacro VolnaBeginProgress
+  !macroend
+
+  !macro customFiles_x64
+    !insertmacro VolnaProgressStage finishing
+  !macroend
+
+  !macro VolnaCheckUninstallResult
+    ; Сохраняем обработку результата из installUtil.nsh, включая продолжение при ошибке запуска.
+    IfErrors 0 +3
+    DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
+    Return
+
+    ${If} $R0 != 0
+      !insertmacro VolnaFinishProgress failed
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0"
+      DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  !macroend
+
+  !macro customUnInstallCheck
+    !insertmacro VolnaCheckUninstallResult
+  !macroend
+
+  !macro customUnInstallCheckCurrentUser
+    !insertmacro VolnaCheckUninstallResult
+  !macroend
+
+  Function .onInstFailed
+    !insertmacro VolnaFinishProgress failed
+  FunctionEnd
+!endif
+
 !macro customCheckAppRunning
   !ifdef VOLNA_TEST_ONLY
     ; Извлечённый деинсталлятор тестовой сборки также не должен изменять систему.
@@ -49,6 +86,9 @@
         ${ExitDo}
       ${EndIf}
       ${If} $R9 == 27
+        !ifndef BUILD_UNINSTALLER
+          !insertmacro VolnaFinishProgress failed
+        !endif
         MessageBox MB_OK|MB_ICONSTOP "Закрой SoundCloud и повтори установку." /SD IDOK
         SetErrorLevel 1
         Quit
@@ -56,6 +96,9 @@
       Sleep 1000
       IntOp $R9 $R9 + 1
     ${Loop}
+    !ifndef BUILD_UNINSTALLER
+      !insertmacro VolnaProgressStage installing
+    !endif
 !macroend
 
 !macro customUnInit
@@ -92,6 +135,7 @@
     ${EndIf}
     System::Call 'kernel32::CloseHandle(p r3)'
   ${EndIf}
+  !insertmacro VolnaFinishProgress failed
   MessageBox MB_OK|MB_ICONSTOP "Не удалось подтвердить путь установки SoundCloud." /SD IDOK
   SetErrorLevel 1
   Quit
@@ -100,6 +144,7 @@ volna_location_ready:
   WriteRegStr HKCU "${VOLNA_PROTOCOL}" "URL Protocol" ""
   WriteRegStr HKCU "${VOLNA_PROTOCOL}\DefaultIcon" "" '"$INSTDIR\${PRODUCT_FILENAME}.exe",0'
   WriteRegStr HKCU "${VOLNA_PROTOCOL}\shell\open\command" "" '${VOLNA_OPEN_COMMAND}'
+  !insertmacro VolnaFinishProgress done
 !macroend
 
 !macro customUnInstall

@@ -1130,6 +1130,13 @@ impl Desktop {
         self.english
     }
 
+    pub fn update_appearance(&self, generation: u64) -> crate::update::Appearance {
+        crate::update::Appearance {
+            english: self.english(),
+            reduce_motion: self.current(generation).is_some_and(reduces_motion),
+        }
+    }
+
     pub fn paused_for_update(&self, generation: u64) -> bool {
         self.pending.is_none()
             && self.opened.is_none()

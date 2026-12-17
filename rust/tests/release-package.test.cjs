@@ -66,6 +66,33 @@ test('тестовый NSIS прерывается до обновления, а
     assert.doesNotMatch(macros, /^[ \t]*(?:RMDir|Delete|ExecWait|Exec)\b/im);
 });
 
+test('NSIS открывает окно только при тихом обновлении с перезапуском', () => {
+    const tools = path.resolve(__dirname, '../tools');
+    const progress = fs.readFileSync(path.join(tools, 'update-progress.nsh'), 'utf8');
+    const installer = fs.readFileSync(path.join(tools, 'release-installer.nsh'), 'utf8');
+    assert.match(progress, /^!ifndef BUILD_UNINSTALLER/);
+    assert.match(progress, /\$\{If\} \$\{Silent\}\s+\$\{AndIf\} \$\{isUpdated\}\s+\$\{AndIf\} \$\{isForceRun\}\s+Call VolnaStartProgressWindow/);
+    assert.match(installer, /!macro customInit\s+!insertmacro VolnaBeginProgress\s+!macroend/);
+    assert.match(installer, /!macro customFiles_x64\s+!insertmacro VolnaProgressStage finishing\s+!macroend/);
+    assert.match(installer, /\$\{Loop\}\s+!ifndef BUILD_UNINSTALLER\s+!insertmacro VolnaProgressStage installing/);
+    assert.match(installer, /!insertmacro VolnaFinishProgress done\s+!macroend/);
+});
+
+test('NSIS закрывает своё окно перед выходом при ошибке старого деинсталлятора', () => {
+    const tools = path.resolve(__dirname, '../tools');
+    const installer = fs.readFileSync(path.join(tools, 'release-installer.nsh'), 'utf8');
+    for (const macro of ['customUnInstallCheck', 'customUnInstallCheckCurrentUser']) {
+        assert.match(installer, new RegExp(`!macro ${macro}\\s+!insertmacro VolnaCheckUninstallResult\\s+!macroend`));
+    }
+    const result = /!macro VolnaCheckUninstallResult([\s\S]*?)!macroend/.exec(installer)?.[1];
+    assert.ok(result);
+    assert.match(result, /IfErrors 0 \+3\s+DetailPrint [^\n]+\s+Return/);
+    assert.match(result, /\$\{If\} \$R0 != 0\s+!insertmacro VolnaFinishProgress failed\s+MessageBox [^\n]+\$R0[^\n]*\s+DetailPrint [^\n]+\s+SetErrorLevel 2\s+Quit/);
+
+    const progress = fs.readFileSync(path.join(tools, 'update-progress.nsh'), 'utf8');
+    assert.match(progress, /WaitForSingleObject\(p \$VolnaProgressProcess, i 1500\) i\.r0'\s+\$\{If\} \$0 = 258[^\n]*\s+System::Call 'kernel32::TerminateProcess\(p \$VolnaProgressProcess, i 1\)'\s+System::Call 'kernel32::WaitForSingleObject\(p \$VolnaProgressProcess, i 250\)'/);
+});
+
 test('собирает и статически извлекает совместимый тестовый комплект', {
     skip: !process.env.SC_UPGRADE_SCRATCH || !process.env.VOLNA_RELEASE_FIXTURE || !process.env.VOLNA_RELEASE_7Z,
 }, async t => {
@@ -99,9 +126,13 @@ test('собирает и статически извлекает совмест
     assert.ok(path.isAbsolute(sevenZip));
     const extract = path.join(temporary, 'extract');
     const nested = '$PLUGINSDIR\\app-64.7z';
-    execFileSync(sevenZip, ['x', result.installer, nested, '-o' + extract, '-y']);
+    const progress = '$PLUGINSDIR\\update-progress.exe';
+    execFileSync(sevenZip, ['x', result.installer, nested, progress, '-o' + extract, '-y']);
+    const progressBytes = fs.readFileSync(path.join(extract, progress));
+    assert.equal(progressBytes.subarray(0, 2).toString('ascii'), 'MZ');
     const files = path.join(temporary, 'files');
     execFileSync(sevenZip, ['x', path.join(extract, nested), '-o' + files, '-y']);
+    assert.ok(!fs.existsSync(path.join(files, 'update-progress.exe')));
     const marker = fs.readFileSync(path.join(files, 'rust-channel.json'));
     assert.deepEqual(JSON.parse(marker), { schema: 1, version, publicKey: key, testOnly: true });
     const expected = parseManifest(before);

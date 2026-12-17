@@ -20,6 +20,12 @@ pub const STARTUP_WINDOW: Duration = Duration::from_secs(20);
 pub const PROMPT_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
+pub struct Appearance {
+    pub english: bool,
+    pub reduce_motion: bool,
+}
+
+#[derive(Clone, Copy)]
 pub enum Mode {
     Manual,
     Restart,
